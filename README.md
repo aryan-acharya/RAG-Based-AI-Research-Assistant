@@ -74,7 +74,7 @@ pytest -v
 ## Roadmap & Milestones
 
 - [x] **Milestone 1:** Project setup, virtual environment, and PyMuPDF document loader with page tracking.
-- [ ] **Milestone 2:** Text chunking strategy preserving document and page metadata.
+- [x] **Milestone 2:** Text chunking strategy preserving document and page metadata.
 - [ ] **Milestone 3:** Sentence Transformers embeddings & FAISS vector database.
 - [ ] **Milestone 4:** Local Ollama (Qwen3 4B) prompt engineering and grounded RAG pipeline.
 - [ ] **Milestone 5:** Streamlit web application with multi-PDF upload and citation inspector.
