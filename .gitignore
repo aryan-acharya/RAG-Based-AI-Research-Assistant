@@ -4,5 +4,6 @@ __pycache__/
 .pytest_cache/
 data/uploads/*
 data/faiss_index/*
+data/demo/*
 !data/uploads/.gitkeep
 !data/faiss_index/.gitkeep
