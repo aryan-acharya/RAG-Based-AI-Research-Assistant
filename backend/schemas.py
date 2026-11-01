@@ -35,3 +35,21 @@ class DeleteResponse(BaseModel):
     message: str = Field(..., description="Success message")
     filename: str = Field(..., description="Name of the deleted file")
 
+
+class ProcessDocumentResponse(BaseModel):
+    """Response schema for document processing and chunking."""
+
+    filename: str = Field(..., description="Name of the processed PDF file")
+    status: str = Field(..., description="Processing status (e.g., 'processed')")
+    total_pages: int = Field(..., description="Total number of pages in the PDF document")
+    total_characters: int = Field(
+        ..., description="Total number of characters extracted across all pages"
+    )
+    total_chunks: int = Field(..., description="Total number of generated text chunks")
+    chunk_size: int = Field(..., description="Character size parameter used for chunking")
+    chunk_overlap: int = Field(
+        ..., description="Character overlap parameter used between chunks"
+    )
+    message: str = Field(..., description="Human-readable processing summary message")
+
+

@@ -7,15 +7,18 @@ from pathlib import Path
 from typing import List
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 import pymupdf
 
 from backend.schemas import (
     DeleteResponse,
     DocumentListResponse,
     DocumentMetadata,
+    ProcessDocumentResponse,
     UploadResponse,
 )
+from src.chunker import DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP, chunk_text
+from src.pdf_loader import PDFLoaderError, load_pdf
 
 logger = logging.getLogger(__name__)
 
@@ -377,3 +380,142 @@ def delete_document(
         message=f"Document '{clean_name}' deleted successfully.",
         filename=clean_name,
     )
+
+
+@router.post(
+    "/{filename}/process",
+    response_model=ProcessDocumentResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Process and chunk an uploaded PDF document",
+)
+def process_document(
+    filename: str,
+    chunk_size: int = Query(
+        DEFAULT_CHUNK_SIZE,
+        gt=0,
+        description="Target character size for text chunks",
+    ),
+    chunk_overlap: int = Query(
+        DEFAULT_CHUNK_OVERLAP,
+        ge=0,
+        description="Character overlap between consecutive chunks",
+    ),
+    uploads_dir: Path = Depends(get_uploads_dir),
+) -> ProcessDocumentResponse:
+    """Processes an uploaded PDF document by extracting text and creating chunks.
+
+    Pipeline:
+    1. Validates and sanitizes filename against path traversal.
+    2. Validates PDF extension.
+    3. Confirms document exists within uploads directory.
+    4. Validates chunk parameters (chunk_overlap must be strictly less than chunk_size).
+    5. Extracts text page-by-page using src.pdf_loader.load_pdf.
+    6. Verifies that the PDF contains extractable text.
+    7. Splits extracted pages into overlapping chunks using src.chunker.chunk_text.
+    8. Preserves lineage metadata (filename, page numbers, chunk IDs).
+    9. Returns a structured JSON summary with processing statistics.
+    """
+    clean_name = _sanitize_filename(filename)
+
+    if not clean_name.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported file format: only PDF files (.pdf) can be processed.",
+        )
+
+    target_path = uploads_dir / clean_name
+
+    # Guard against path traversal
+    try:
+        resolved_target = target_path.resolve()
+        resolved_uploads = uploads_dir.resolve()
+        if not resolved_target.is_relative_to(resolved_uploads):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid filename: path traversal detected.",
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file path.",
+        ) from exc
+
+    if not target_path.exists() or not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{clean_name}' not found.",
+        )
+
+    if chunk_overlap >= chunk_size:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"chunk_overlap ({chunk_overlap}) must be strictly less than chunk_size ({chunk_size}).",
+        )
+
+    try:
+        pages = load_pdf(target_path, clean_whitespace=True, skip_empty_pages=False)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{clean_name}' not found.",
+        )
+    except PDFLoaderError as exc:
+        logger.warning("PDFLoaderError while processing '%s': %s", clean_name, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to extract text from '{clean_name}': {exc}",
+        ) from exc
+    except Exception as exc:
+        logger.error("Unexpected error loading PDF '%s': %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while reading the document.",
+        ) from exc
+
+    total_pages = len(pages)
+    if total_pages == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Document '{clean_name}' contains 0 pages.",
+        )
+
+    total_characters = sum(len(p.text) for p in pages)
+    if total_characters == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Document '{clean_name}' contains no extractable text. Scanned or image-only PDFs without OCR are not supported.",
+        )
+
+    try:
+        chunks = chunk_text(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid chunk configuration: {exc}",
+        ) from exc
+    except Exception as exc:
+        logger.error("Unexpected error chunking document '%s': %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while processing document chunks.",
+        ) from exc
+
+    logger.info(
+        "Successfully processed '%s': %d pages, %d chars, %d chunks",
+        clean_name,
+        total_pages,
+        total_characters,
+        len(chunks),
+    )
+
+    return ProcessDocumentResponse(
+        filename=clean_name,
+        status="processed",
+        total_pages=total_pages,
+        total_characters=total_characters,
+        total_chunks=len(chunks),
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        message=f"Document '{clean_name}' successfully processed into {len(chunks)} chunks across {total_pages} pages.",
+    )
+
