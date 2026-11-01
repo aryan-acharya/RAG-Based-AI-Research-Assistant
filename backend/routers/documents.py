@@ -1,0 +1,379 @@
+"""Document management router for uploading, listing, and deleting PDF documents."""
+
+from datetime import datetime, timezone
+import logging
+import os
+from pathlib import Path
+from typing import List
+import uuid
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+import pymupdf
+
+from backend.schemas import (
+    DeleteResponse,
+    DocumentListResponse,
+    DocumentMetadata,
+    UploadResponse,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/documents", tags=["Documents"])
+
+# Configuration constants
+DEFAULT_UPLOADS_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "uploads"
+MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB limit
+STREAM_CHUNK_SIZE_BYTES = 1024 * 1024   # 1 MB read chunk
+PDF_MAGIC_HEADER = b"%PDF-"
+
+
+def get_uploads_dir() -> Path:
+    """Dependency that provides the target directory for PDF uploads."""
+    DEFAULT_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    return DEFAULT_UPLOADS_DIR
+
+
+def _sanitize_filename(raw_filename: str) -> str:
+    """Validates and sanitizes a filename, guarding against path traversal.
+
+    Args:
+        raw_filename: Filename string provided in request.
+
+    Returns:
+        Safe base filename string.
+
+    Raises:
+        HTTPException: If filename is empty, contains path traversal tokens, or is unsafe.
+    """
+    if not raw_filename or not raw_filename.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Filename cannot be empty.",
+        )
+
+    # Check for path traversal characters
+    if "/" in raw_filename or "\\" in raw_filename or ".." in raw_filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename: path traversal characters are not permitted.",
+        )
+
+    clean_name = Path(raw_filename).name.strip()
+    if clean_name.startswith(".") or not clean_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename: hidden or dotfiles are not permitted.",
+        )
+
+    return clean_name
+
+
+def _extract_pdf_page_count_from_bytes(pdf_bytes: bytes, filename: str = "document.pdf") -> int:
+    """Inspects in-memory PDF bytes using PyMuPDF to extract page count and verify integrity.
+
+    Passing in-memory stream guarantees that no native operating system file handles are
+    locked on disk if the document proves to be corrupted.
+
+    Args:
+        pdf_bytes: Raw bytes of the PDF.
+        filename: Optional filename for logging.
+
+    Returns:
+        Integer count of pages in the PDF.
+
+    Raises:
+        HTTPException: If the PDF is corrupted, empty, or unreadable.
+    """
+    try:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        page_count = len(doc)
+        doc.close()
+
+        if page_count == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid PDF document: file contains 0 pages.",
+            )
+        return page_count
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("PyMuPDF integrity validation failed for '%s': %s", filename, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Corrupted or unreadable PDF document: {exc}",
+        ) from exc
+
+
+def _atomic_finalize_file(temp_path: Path, target_path: Path, filename: str) -> None:
+    """Atomically finalizes the temporary file into target_path without ever overwriting.
+
+    Primary strategy:
+    1. Attempt os.link(temp_path, target_path).
+       - If destination exists (FileExistsError): raises HTTP 409 Conflict.
+       - If successful: the file is published atomically. Temporary-file cleanup is attempted,
+         and any cleanup errors are logged without invalidating the successful upload.
+
+    Fallback strategy:
+    2. On Windows (os.name == 'nt') when hard links are unsupported/unprivileged:
+       - Attempt os.rename(temp_path, target_path). On Windows, MoveFileExW raises FileExistsError
+         if the destination already exists, guaranteeing atomic non-overwriting publication.
+       - If FileExistsError: raises HTTP 409 Conflict.
+    3. On POSIX systems (os.name != 'nt'):
+       - Never use os.rename() as fallback because POSIX rename() silently overwrites existing files.
+       - If os.link() failed for reasons other than FileExistsError, fail safely with HTTP 500.
+
+    Guarantees:
+    - An existing document is never overwritten.
+    - No partially written file is ever exposed under target_path.
+    - Destination file is never deleted during cleanup.
+    - Temporary file is cleaned up safely without converting a successful publication into a failure.
+    """
+    published = False
+
+    # 1. Primary strategy: os.link()
+    try:
+        os.link(temp_path, target_path)
+        published = True
+    except FileExistsError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A document named '{filename}' already exists. Please delete it first or rename the file.",
+        )
+    except OSError as exc:
+        logger.debug("os.link failed for '%s' -> '%s': %s", temp_path, target_path, exc)
+
+    if published:
+        # File is already safely and atomically published. Clean up temp file separately.
+        try:
+            temp_path.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.warning("Failed to clean up temporary file '%s' after successful link: %s", temp_path, exc)
+        return
+
+    # 2. Windows-only fallback: os.rename() (atomic & non-overwriting on Windows)
+    if os.name == "nt":
+        try:
+            os.rename(temp_path, target_path)
+            published = True
+        except FileExistsError:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"A document named '{filename}' already exists. Please delete it first or rename the file.",
+            )
+        except OSError as exc:
+            logger.error("Windows os.rename failed for '%s' -> '%s': %s", temp_path, target_path, exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to finalize document on Windows filesystem: {exc}",
+            ) from exc
+        return
+
+    # 3. Non-Windows systems where os.link() failed:
+    # Do NOT fall back to os.rename() because POSIX rename silently clobbers existing files.
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Atomic document publication failed: hard links are not supported on this filesystem.",
+    )
+
+
+
+@router.post(
+    "/upload",
+    response_model=UploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload a PDF research paper",
+)
+async def upload_document(
+    file: UploadFile = File(..., description="PDF document file to upload"),
+    uploads_dir: Path = Depends(get_uploads_dir),
+) -> UploadResponse:
+    """Accepts, validates, and stores a single PDF document in the uploads directory.
+
+    Validation pipeline:
+    1. Rejects unsafe filenames and path traversal attempts.
+    2. Validates .pdf extension (case-insensitive).
+    3. Prevents duplicate uploads (HTTP 409 Conflict).
+    4. Generates a unique temporary filename (uuid4) and opens with exclusive creation ('xb').
+    5. Streams file content chunk-by-chunk to enforce 25 MB max size without memory bloat.
+    6. Rejects 0-byte empty files.
+    7. Validates standard %PDF- magic header.
+    8. Verifies document structure and page count using PyMuPDF in-memory stream.
+    9. Atomically finalizes the file into target destination without overwriting.
+    10. Automatically cleans up incomplete temporary files if any error occurs.
+    """
+    clean_name = _sanitize_filename(file.filename or "")
+
+    # Validate file extension
+    if not clean_name.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported file format: only PDF files (.pdf) are accepted.",
+        )
+
+    target_path = uploads_dir / clean_name
+
+    # Pre-check for duplicate document
+    if target_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A document named '{clean_name}' already exists. Please delete it first or rename the file.",
+        )
+
+    # Generate unique temporary file with exclusive creation ('xb')
+    unique_id = uuid.uuid4().hex
+    temp_path = uploads_dir / f".{clean_name}.{unique_id}.tmp"
+    total_bytes = 0
+    first_chunk = True
+
+    try:
+        with open(temp_path, "xb") as f_out:
+            while True:
+                chunk = await file.read(STREAM_CHUNK_SIZE_BYTES)
+                if not chunk:
+                    break
+
+                if first_chunk:
+                    if not chunk.startswith(PDF_MAGIC_HEADER):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Invalid file format: file does not contain a valid '%PDF-' header.",
+                        )
+                    first_chunk = False
+
+                total_bytes += len(chunk)
+                if total_bytes > MAX_FILE_SIZE_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"File exceeds maximum allowed size of {MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB.",
+                    )
+                f_out.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file is empty (0 bytes).",
+            )
+
+        # Read back written bytes for in-memory PyMuPDF validation
+        with open(temp_path, "rb") as f_in:
+            file_bytes = f_in.read()
+
+        page_count = _extract_pdf_page_count_from_bytes(file_bytes, filename=clean_name)
+
+        # Atomically finalize temporary file into target path without overwriting
+        _atomic_finalize_file(temp_path, target_path, clean_name)
+
+        stat = target_path.stat()
+        uploaded_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+
+        logger.info("Successfully uploaded '%s' (%d bytes, %d pages)", clean_name, stat.st_size, page_count)
+
+        return UploadResponse(
+            message=f"Document '{clean_name}' uploaded successfully.",
+            document=DocumentMetadata(
+                filename=clean_name,
+                size_bytes=stat.st_size,
+                page_count=page_count,
+                uploaded_at=uploaded_at,
+            ),
+        )
+
+    except Exception:
+        # Guarantee cleanup of incomplete temporary files on any failure
+        if temp_path.exists():
+            try:
+                temp_path.unlink()
+            except Exception as e:
+                logger.error("Failed to clean up temp file '%s': %s", temp_path, e)
+        raise
+
+
+@router.get(
+    "",
+    response_model=DocumentListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List all uploaded PDF documents",
+)
+def list_documents(
+    uploads_dir: Path = Depends(get_uploads_dir),
+) -> DocumentListResponse:
+    """Lists all stored PDF documents along with metadata (size, page count, upload time)."""
+    documents: List[DocumentMetadata] = []
+
+    if uploads_dir.exists():
+        for entry in sorted(uploads_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_file() and entry.suffix.lower() == ".pdf" and not entry.name.startswith("."):
+                try:
+                    stat = entry.stat()
+                    uploaded_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+                    with open(entry, "rb") as f_doc:
+                        doc_bytes = f_doc.read()
+                    page_count = _extract_pdf_page_count_from_bytes(doc_bytes, filename=entry.name)
+                    documents.append(
+                        DocumentMetadata(
+                            filename=entry.name,
+                            size_bytes=stat.st_size,
+                            page_count=page_count,
+                            uploaded_at=uploaded_at,
+                        )
+                    )
+                except Exception as exc:
+                    logger.warning("Skipping unreadable document '%s': %s", entry.name, exc)
+
+    return DocumentListResponse(
+        total_documents=len(documents),
+        documents=documents,
+    )
+
+
+@router.delete(
+    "/{filename}",
+    response_model=DeleteResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Delete an uploaded PDF document",
+)
+def delete_document(
+    filename: str,
+    uploads_dir: Path = Depends(get_uploads_dir),
+) -> DeleteResponse:
+    """Deletes a selected PDF document from the uploads storage.
+
+    Guarantees:
+    - Rejects path traversal characters.
+    - Prevents deletion of files outside the uploads directory.
+    - Returns HTTP 404 if file does not exist.
+    """
+    clean_name = _sanitize_filename(filename)
+
+    target_path = uploads_dir / clean_name
+
+    # Guard against escaping the uploads directory
+    try:
+        resolved_target = target_path.resolve()
+        resolved_uploads = uploads_dir.resolve()
+        if not resolved_target.is_relative_to(resolved_uploads):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid filename: path traversal detected.",
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file path.",
+        ) from exc
+
+    if not target_path.exists() or not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{clean_name}' not found.",
+        )
+
+    target_path.unlink()
+    logger.info("Deleted document '%s' from uploads storage", clean_name)
+
+    return DeleteResponse(
+        message=f"Document '{clean_name}' deleted successfully.",
+        filename=clean_name,
+    )
