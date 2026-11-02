@@ -1,7 +1,7 @@
 """Pydantic schemas for the FastAPI backend."""
 
-from typing import List
-from pydantic import BaseModel, Field
+from typing import Dict, List
+from pydantic import BaseModel, Field, field_validator
 
 
 class DocumentMetadata(BaseModel):
@@ -66,4 +66,64 @@ class DocumentEmbedResponse(BaseModel):
     message: str = Field(..., description="Human-readable embedding summary message")
 
 
+class DocumentIndexResponse(BaseModel):
+    """Response schema for document indexing into the FAISS vector store."""
+
+    filename: str = Field(..., description="Name of the indexed PDF file")
+    status: str = Field(default="indexed", description="Indexing status (e.g., 'indexed')")
+    total_pages: int = Field(..., description="Total number of pages in the PDF document")
+    total_chunks: int = Field(..., description="Total number of generated text chunks indexed")
+    embedding_dimension: int = Field(..., description="Dimensionality of vector embeddings")
+    message: str = Field(..., description="Human-readable indexing summary message")
+
+
+class IndexStatusResponse(BaseModel):
+    """Response schema for vector store indexing status and diagnostics."""
+
+    total_documents: int = Field(..., description="Total number of documents indexed")
+    total_chunks: int = Field(..., description="Total number of chunks indexed in FAISS")
+    embedding_dimension: int = Field(..., description="Embedding vector dimension")
+    indexed_documents: List[str] = Field(
+        default_factory=list, description="List of indexed document filenames"
+    )
+    document_chunk_counts: Dict[str, int] = Field(
+        default_factory=dict, description="Mapping of filename to indexed chunk count"
+    )
+
+
+class SearchRequest(BaseModel):
+    """Request schema for semantic vector search."""
+
+    query: str = Field(..., min_length=1, description="Search query string")
+    top_k: int = Field(default=5, ge=1, le=100, description="Maximum number of chunks to retrieve (1-100)")
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, v: str) -> str:
+        """Reject empty or whitespace-only search queries."""
+        if not v or not v.strip():
+            raise ValueError("Search query cannot be empty or whitespace-only.")
+        return v.strip()
+
+
+class SearchResultItem(BaseModel):
+    """Individual retrieved chunk result in semantic similarity search."""
+
+    chunk_id: str = Field(..., description="Unique chunk identifier")
+    source: str = Field(..., description="Source document filename")
+    page_number: int = Field(..., description="1-based page number")
+    chunk_index: int = Field(..., description="Index of chunk within page")
+    text: str = Field(..., description="Extracted text chunk content")
+    score: float = Field(..., description="Cosine similarity score")
+
+
+class SearchResponse(BaseModel):
+    """Response schema for semantic similarity search."""
+
+    query: str = Field(..., description="User search query")
+    top_k: int = Field(..., description="Requested top_k retrieval count")
+    total_results: int = Field(..., description="Number of results returned")
+    results: List[SearchResultItem] = Field(
+        default_factory=list, description="Ranked list of matching search results"
+    )
 

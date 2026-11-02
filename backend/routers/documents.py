@@ -14,10 +14,22 @@ import pymupdf
 from backend.schemas import (
     DeleteResponse,
     DocumentEmbedResponse,
+    DocumentIndexResponse,
     DocumentListResponse,
     DocumentMetadata,
+    IndexStatusResponse,
     ProcessDocumentResponse,
+    SearchRequest,
+    SearchResponse,
+    SearchResultItem,
     UploadResponse,
+)
+from backend.services import (
+    DuplicateDocumentError,
+    InvalidDocumentError,
+    InvalidEmbeddingError,
+    VectorStoreService,
+    get_vector_store_service,
 )
 from src.chunker import DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP, chunk_text
 from src.embedder import Embedder
@@ -44,6 +56,11 @@ def get_uploads_dir() -> Path:
 def get_embedder() -> Embedder:
     """Dependency that provides an Embedder instance."""
     return Embedder()
+
+
+def get_vector_store() -> VectorStoreService:
+    """Dependency that provides the shared VectorStoreService singleton."""
+    return get_vector_store_service()
 
 
 def _sanitize_filename(raw_filename: str) -> str:
@@ -337,6 +354,109 @@ def list_documents(
     return DocumentListResponse(
         total_documents=len(documents),
         documents=documents,
+    )
+
+
+@router.get(
+    "/index/status",
+    response_model=IndexStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get vector store indexing status and diagnostics",
+)
+def get_indexing_status(
+    vector_store: VectorStoreService = Depends(get_vector_store),
+) -> IndexStatusResponse:
+    """Returns diagnostic and operational metadata about the in-memory vector store.
+
+    Reuses VectorStoreService.get_status().
+    """
+    raw_status = vector_store.get_status()
+    return IndexStatusResponse(
+        total_documents=raw_status["total_documents"],
+        total_chunks=raw_status["total_chunks"],
+        embedding_dimension=raw_status["dimension"],
+        indexed_documents=raw_status["indexed_documents"],
+        document_chunk_counts=raw_status["document_chunk_counts"],
+    )
+
+
+@router.post(
+    "/search",
+    response_model=SearchResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Semantic similarity search over indexed document chunks",
+)
+def search_documents(
+    request: SearchRequest,
+    embedder: Embedder = Depends(get_embedder),
+    vector_store: VectorStoreService = Depends(get_vector_store),
+) -> SearchResponse:
+    """Performs semantic similarity search against indexed document chunks.
+
+    Pipeline:
+    1. Validates query and top_k parameters (Pydantic SearchRequest).
+    2. If vector store is empty (total_chunks == 0), returns empty results immediately without embedding.
+    3. Generates 384-dimensional query vector via embedder.embed_query(query).
+    4. Searches vector store for top_k nearest neighbors using inner product (cosine similarity).
+    5. Formats SearchResult instances into SearchResultItem response schemas.
+    6. Returns ranked results in descending similarity order.
+    """
+    clean_query = request.query.strip()
+    if not clean_query:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Search query cannot be empty or whitespace-only.",
+        )
+
+    # 1. Graceful empty vector store handling (skip query embedding)
+    if vector_store.total_chunks == 0:
+        return SearchResponse(
+            query=clean_query,
+            top_k=request.top_k,
+            total_results=0,
+            results=[],
+        )
+
+    # 2. Generate dense query embedding vector
+    try:
+        query_embedding = embedder.embed_query(clean_query)
+    except Exception as exc:
+        logger.error("Unexpected error generating query embedding for '%s': %s", clean_query, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while generating query embedding.",
+        ) from exc
+
+    # 3. Search vector store
+    try:
+        search_results = vector_store.search(query_embedding, top_k=request.top_k)
+    except Exception as exc:
+        logger.error("Unexpected error searching vector store for query '%s': %s", clean_query, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred during similarity search.",
+        ) from exc
+
+    # 4. Transform results into schema items, preserving lineage metadata
+    items: List[SearchResultItem] = []
+    for res in search_results:
+        chunk = res.chunk
+        items.append(
+            SearchResultItem(
+                chunk_id=chunk.chunk_id,
+                source=chunk.source,
+                page_number=chunk.page_number,
+                chunk_index=chunk.chunk_index,
+                text=chunk.text,
+                score=float(res.score),
+            )
+        )
+
+    return SearchResponse(
+        query=clean_query,
+        top_k=request.top_k,
+        total_results=len(items),
+        results=items,
     )
 
 
@@ -748,3 +868,198 @@ def embed_document(
     )
 
 
+@router.post(
+    "/{filename}/index",
+    response_model=DocumentIndexResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Index an uploaded PDF document into the FAISS vector store",
+)
+def index_document(
+    filename: str,
+    chunk_size: int = Query(
+        DEFAULT_CHUNK_SIZE,
+        gt=0,
+        description="Target character size for text chunks",
+    ),
+    chunk_overlap: int = Query(
+        DEFAULT_CHUNK_OVERLAP,
+        ge=0,
+        description="Character overlap between consecutive chunks",
+    ),
+    batch_size: int = Query(
+        DEFAULT_BATCH_SIZE,
+        gt=0,
+        description="Number of chunks processed per embedding forward pass",
+    ),
+    uploads_dir: Path = Depends(get_uploads_dir),
+    embedder: Embedder = Depends(get_embedder),
+    vector_store: VectorStoreService = Depends(get_vector_store),
+) -> DocumentIndexResponse:
+    """Extracts text, chunks the document, generates embeddings, and indexes them in FAISS.
+
+    Pipeline:
+    1. Validates and sanitizes filename against path traversal and non-PDF extensions.
+    2. Enforces service-level filename validation rules.
+    3. Confirms document exists within uploads directory.
+    4. Preliminary optimization: rejects duplicate indexing (HTTP 409 Conflict) before loading PDF.
+    5. Validates chunk parameters (chunk_overlap must be strictly less than chunk_size).
+    6. Extracts text page-by-page using src.pdf_loader.load_pdf.
+    7. Verifies that the PDF contains extractable text.
+    8. Splits extracted pages into overlapping chunks using src.chunker.chunk_text.
+    9. Generates dense embeddings via embedder.embed_chunks(chunks, batch_size=batch_size).
+    10. Ingests chunks and embeddings into VectorStoreService.add_document().
+        - VectorStoreService remains the thread-safe final authority for duplicate rejection (HTTP 409).
+    11. Returns structured indexing summary with document statistics.
+    """
+    clean_name = _sanitize_filename(filename)
+
+    try:
+        clean_name = VectorStoreService.validate_filename(clean_name)
+    except InvalidDocumentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    target_path = uploads_dir / clean_name
+
+    # Guard against path traversal
+    try:
+        resolved_target = target_path.resolve()
+        resolved_uploads = uploads_dir.resolve()
+        if not resolved_target.is_relative_to(resolved_uploads):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid filename: path traversal detected.",
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file path.",
+        ) from exc
+
+    if not target_path.exists() or not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{clean_name}' not found.",
+        )
+
+    # Preliminary check: reject early if already indexed to avoid costly compute
+    if vector_store.is_document_indexed(clean_name):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Document '{clean_name}' has already been indexed in the vector store.",
+        )
+
+    if chunk_overlap >= chunk_size:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"chunk_overlap ({chunk_overlap}) must be strictly less than chunk_size ({chunk_size}).",
+        )
+
+    if batch_size <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"batch_size must be a positive integer, got {batch_size}.",
+        )
+
+    try:
+        pages = load_pdf(target_path, clean_whitespace=True, skip_empty_pages=False)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{clean_name}' not found.",
+        )
+    except PDFLoaderError as exc:
+        logger.warning("PDFLoaderError while processing '%s' for indexing: %s", clean_name, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to extract text from '{clean_name}': {exc}",
+        ) from exc
+    except Exception as exc:
+        logger.error("Unexpected error loading PDF '%s' for indexing: %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while reading the document.",
+        ) from exc
+
+    total_pages = len(pages)
+    if total_pages == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Document '{clean_name}' contains 0 pages.",
+        )
+
+    total_characters = sum(len(p.text) for p in pages)
+    if total_characters == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Document '{clean_name}' contains no extractable text. Scanned or image-only PDFs without OCR are not supported.",
+        )
+
+    try:
+        chunks = chunk_text(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid chunk configuration: {exc}",
+        ) from exc
+    except Exception as exc:
+        logger.error("Unexpected error chunking document '%s' for indexing: %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while processing document chunks.",
+        ) from exc
+
+    try:
+        embeddings = embedder.embed_chunks(chunks, batch_size=batch_size)
+    except Exception as exc:
+        logger.error("Unexpected error generating embeddings for '%s': %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while generating document embeddings.",
+        ) from exc
+
+    # Ingest into VectorStoreService (authoritative duplicate prevention & rollback protection)
+    try:
+        added_chunks = vector_store.add_document(clean_name, chunks, embeddings)
+    except DuplicateDocumentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Document '{clean_name}' has already been indexed in the vector store.",
+        ) from exc
+    except InvalidDocumentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except InvalidEmbeddingError as exc:
+        logger.error("Invalid embedding rejected by VectorStoreService for '%s': %s", clean_name, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Embedding matrix failed vector store validation.",
+        ) from exc
+    except Exception as exc:
+        logger.error("Unexpected error ingesting document '%s' into vector store: %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while indexing document in vector store.",
+        ) from exc
+
+    dimension = vector_store.dimension
+
+    logger.info(
+        "Successfully indexed document '%s': %d chunks, dimension=%d",
+        clean_name,
+        added_chunks,
+        dimension,
+    )
+
+    return DocumentIndexResponse(
+        filename=clean_name,
+        status="indexed",
+        total_pages=total_pages,
+        total_chunks=added_chunks,
+        embedding_dimension=dimension,
+        message=f"Successfully indexed '{clean_name}' with {added_chunks} chunks in the vector store.",
+    )
