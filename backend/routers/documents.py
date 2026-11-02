@@ -8,16 +8,19 @@ from typing import List
 import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+import numpy as np
 import pymupdf
 
 from backend.schemas import (
     DeleteResponse,
+    DocumentEmbedResponse,
     DocumentListResponse,
     DocumentMetadata,
     ProcessDocumentResponse,
     UploadResponse,
 )
 from src.chunker import DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP, chunk_text
+from src.embedder import Embedder
 from src.pdf_loader import PDFLoaderError, load_pdf
 
 logger = logging.getLogger(__name__)
@@ -29,12 +32,18 @@ DEFAULT_UPLOADS_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "
 MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB limit
 STREAM_CHUNK_SIZE_BYTES = 1024 * 1024   # 1 MB read chunk
 PDF_MAGIC_HEADER = b"%PDF-"
+DEFAULT_BATCH_SIZE = 32
 
 
 def get_uploads_dir() -> Path:
     """Dependency that provides the target directory for PDF uploads."""
     DEFAULT_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     return DEFAULT_UPLOADS_DIR
+
+
+def get_embedder() -> Embedder:
+    """Dependency that provides an Embedder instance."""
+    return Embedder()
 
 
 def _sanitize_filename(raw_filename: str) -> str:
@@ -518,4 +527,224 @@ def process_document(
         chunk_overlap=chunk_overlap,
         message=f"Document '{clean_name}' successfully processed into {len(chunks)} chunks across {total_pages} pages.",
     )
+
+
+@router.post(
+    "/{filename}/embed",
+    response_model=DocumentEmbedResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Generate vector embeddings for an uploaded PDF document",
+)
+def embed_document(
+    filename: str,
+    chunk_size: int = Query(
+        DEFAULT_CHUNK_SIZE,
+        gt=0,
+        description="Target character size for text chunks",
+    ),
+    chunk_overlap: int = Query(
+        DEFAULT_CHUNK_OVERLAP,
+        ge=0,
+        description="Character overlap between consecutive chunks",
+    ),
+    batch_size: int = Query(
+        DEFAULT_BATCH_SIZE,
+        gt=0,
+        description="Number of chunks processed per embedding forward pass",
+    ),
+    uploads_dir: Path = Depends(get_uploads_dir),
+    embedder: Embedder = Depends(get_embedder),
+) -> DocumentEmbedResponse:
+    """Extracts text, chunks the document, and generates semantic vector embeddings.
+
+    Pipeline:
+    1. Validates and sanitizes filename against path traversal.
+    2. Validates PDF extension.
+    3. Confirms document exists within uploads directory.
+    4. Validates chunk parameters (chunk_overlap must be strictly less than chunk_size).
+    5. Extracts text page-by-page using src.pdf_loader.load_pdf.
+    6. Verifies that the PDF contains extractable text.
+    7. Splits extracted pages into overlapping chunks using src.chunker.chunk_text.
+    8. Generates dense embeddings via embedder.embed_chunks(chunks, batch_size=batch_size).
+    9. Validates embedding matrix:
+       - Must be a 2D numpy.ndarray of float32.
+       - Shape must match (len(chunks), embedding_dimension).
+       - Values must be finite (no NaN or infinity).
+    10. Returns structured embedding statistics (raw vectors are never returned or stored permanently).
+    """
+    clean_name = _sanitize_filename(filename)
+
+    if not clean_name.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported file format: only PDF files (.pdf) can be embedded.",
+        )
+
+    target_path = uploads_dir / clean_name
+
+    # Guard against path traversal
+    try:
+        resolved_target = target_path.resolve()
+        resolved_uploads = uploads_dir.resolve()
+        if not resolved_target.is_relative_to(resolved_uploads):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid filename: path traversal detected.",
+            )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file path.",
+        ) from exc
+
+    if not target_path.exists() or not target_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{clean_name}' not found.",
+        )
+
+    if chunk_overlap >= chunk_size:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"chunk_overlap ({chunk_overlap}) must be strictly less than chunk_size ({chunk_size}).",
+        )
+
+    if batch_size <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"batch_size must be a positive integer, got {batch_size}.",
+        )
+
+    try:
+        pages = load_pdf(target_path, clean_whitespace=True, skip_empty_pages=False)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{clean_name}' not found.",
+        )
+    except PDFLoaderError as exc:
+        logger.warning("PDFLoaderError while processing '%s' for embedding: %s", clean_name, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to extract text from '{clean_name}': {exc}",
+        ) from exc
+    except Exception as exc:
+        logger.error("Unexpected error loading PDF '%s' for embedding: %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while reading the document.",
+        ) from exc
+
+    total_pages = len(pages)
+    if total_pages == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Document '{clean_name}' contains 0 pages.",
+        )
+
+    total_characters = sum(len(p.text) for p in pages)
+    if total_characters == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Document '{clean_name}' contains no extractable text. Scanned or image-only PDFs without OCR are not supported.",
+        )
+
+    try:
+        chunks = chunk_text(pages, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid chunk configuration: {exc}",
+        ) from exc
+    except Exception as exc:
+        logger.error("Unexpected error chunking document '%s' for embedding: %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while processing document chunks.",
+        ) from exc
+
+    try:
+        embeddings = embedder.embed_chunks(chunks, batch_size=batch_size)
+    except Exception as exc:
+        logger.error("Unexpected error generating embeddings for '%s': %s", clean_name, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred while generating document embeddings.",
+        ) from exc
+
+    # Validate the resulting embedding matrix
+    if not isinstance(embeddings, np.ndarray):
+        logger.error("Embedding result is not a numpy array: %s", type(embeddings))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Embedding generation produced an invalid matrix format.",
+        )
+
+    expected_dim = getattr(embedder, "dimension", 384)
+    expected_rows = len(chunks)
+
+    if embeddings.ndim != 2:
+        logger.error("Embedding array is not 2-dimensional: shape %s", embeddings.shape)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Embedding generation produced an unexpected matrix shape.",
+        )
+
+    if embeddings.shape[0] != expected_rows:
+        logger.error(
+            "Embedding row count mismatch: expected %d, got %d",
+            expected_rows,
+            embeddings.shape[0],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Embedding generation row count does not match chunk count.",
+        )
+
+    if embeddings.shape[1] != expected_dim:
+        logger.error(
+            "Embedding dimension mismatch: expected %d, got %d",
+            expected_dim,
+            embeddings.shape[1],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Embedding generation produced an unexpected vector dimension.",
+        )
+
+    if embeddings.dtype != np.float32:
+        logger.error("Embedding dtype mismatch: expected float32, got %s", embeddings.dtype)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Embedding generation produced an unexpected data type.",
+        )
+
+    if not np.all(np.isfinite(embeddings)):
+        logger.error("Embedding array contains non-finite values (NaN or Inf)")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Embedding generation produced non-finite numerical values.",
+        )
+
+    model_name = getattr(embedder, "model_name", "sentence-transformers/all-MiniLM-L6-v2")
+
+    logger.info(
+        "Successfully generated embeddings for '%s': %d chunks, %d-dim, model=%s",
+        clean_name,
+        expected_rows,
+        expected_dim,
+        model_name,
+    )
+
+    return DocumentEmbedResponse(
+        filename=clean_name,
+        status="embedded",
+        total_pages=total_pages,
+        total_chunks=expected_rows,
+        embedding_dimension=expected_dim,
+        model_name=model_name,
+        batch_size=batch_size,
+        message=f"Successfully generated {expected_rows} embeddings of dimension {expected_dim} using '{model_name}'.",
+    )
+
 

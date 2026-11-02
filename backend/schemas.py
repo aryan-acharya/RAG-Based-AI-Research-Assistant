@@ -53,3 +53,17 @@ class ProcessDocumentResponse(BaseModel):
     message: str = Field(..., description="Human-readable processing summary message")
 
 
+class DocumentEmbedResponse(BaseModel):
+    """Response schema for document embedding generation."""
+
+    filename: str = Field(..., description="Name of the embedded PDF file")
+    status: str = Field(..., description="Embedding generation status (e.g., 'embedded')")
+    total_pages: int = Field(..., description="Total number of pages in the PDF document")
+    total_chunks: int = Field(..., description="Total number of generated text chunks embedded")
+    embedding_dimension: int = Field(..., description="Dimensionality of the vector embeddings")
+    model_name: str = Field(..., description="Name of the Sentence Transformer model used")
+    batch_size: int = Field(..., description="Batch size used for embedding forward passes")
+    message: str = Field(..., description="Human-readable embedding summary message")
+
+
+
