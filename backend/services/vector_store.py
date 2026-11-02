@@ -1,28 +1,41 @@
 """Vector Store Service Module.
 
 Provides a thread-safe centralized backend service for managing the in-memory
-FAISS vector store, tracking indexed document metadata, and executing similarity searches.
+FAISS vector store, tracking indexed document metadata, executing similarity searches,
+and providing atomic versioned disk persistence across server restarts.
+
+NOTE ON PERSISTENCE AND STORAGE LAYOUT:
+Disk persistence stores snapshots under data/faiss_index/ (or a configured directory):
+    data/faiss_index/
+        CURRENT                 # Contains the active snapshot folder name
+        snapshots/
+            snapshot-<timestamp>/
+                index.faiss     # Native FAISS binary index
+                metadata.json   # Validated JSON ledger of documents and chunks
+
+Atomic publication is achieved via writing to a temporary file in the index directory
+and atomically swapping the pointer file using os.replace.
 
 NOTE ON MULTI-PROCESS DEPLOYMENT:
 The internal threading.Lock protects concurrent requests handled by threads within a
-single Python process (such as FastAPI/Starlette threadpool workers). If Uvicorn is executed
-with multiple worker processes (e.g. '--workers 4'), each worker process will maintain its own
-independent in-memory index. In multi-worker deployments, inter-process synchronization or
-disk-backed persistence is required.
-
-NOTE ON TRANSACTIONALITY AND ROLLBACK:
-Because the underlying FAISS index is an external C++ index that does not natively provide
-ACID transaction management, the service implements best-effort rollback. If an unhandled exception
-occurs during vector addition or chunk registration, newly added vector IDs are removed via
-index.remove_ids() and appended chunk references are truncated to restore the vector store and
-document ledger to their pre-insertion state.
+single Python process (such as FastAPI/Starlette threadpool workers). In a multi-worker
+Uvicorn deployment ('--workers N'), each worker process maintains an independent in-memory
+cache; a distributed lock or centralized vector database would be required for concurrent
+multi-worker index mutations.
 """
 
 from collections import OrderedDict
+from datetime import datetime, timezone
+import json
 import logging
+import os
+from pathlib import Path
+import shutil
 import threading
-from typing import Any, Dict, List, Optional, Sequence
+import time
+from typing import Any, Dict, List, Optional, Sequence, Union
 
+import faiss
 import numpy as np
 
 from src.chunker import TextChunk
@@ -31,6 +44,13 @@ from src.vector_store import FAISSVectorStore, SearchResult
 logger = logging.getLogger(__name__)
 
 DEFAULT_EMBEDDING_DIMENSION: int = 384
+DEFAULT_INDEX_DIR: Path = Path("data/faiss_index")
+CURRENT_FILE_NAME: str = "CURRENT"
+SNAPSHOTS_DIR_NAME: str = "snapshots"
+INDEX_FILE_NAME: str = "index.faiss"
+METADATA_FILE_NAME: str = "metadata.json"
+METADATA_SCHEMA_VERSION: str = "1.0"
+KEEP_PREVIOUS_SNAPSHOTS: int = 1  # Active snapshot + 1 previous snapshot
 
 
 class VectorStoreServiceError(Exception):
@@ -53,8 +73,14 @@ class InvalidEmbeddingError(VectorStoreServiceError):
     pass
 
 
+class VectorStorePersistenceError(VectorStoreServiceError):
+    """Raised when a disk persistence, restoration, or snapshot operation fails."""
+    pass
+
+
 class VectorStoreService:
-    """Centralized service managing the shared in-memory FAISSVectorStore instance.
+    """Centralized service managing the shared in-memory FAISSVectorStore instance
+    with thread-safe execution and reliable versioned disk persistence.
 
     Responsibilities:
     - Maintains a single FAISSVectorStore instance (dimension: 384).
@@ -64,13 +90,20 @@ class VectorStoreService:
     - Validates text chunks and embedding matrices before ingestion.
     - Provides semantic search capabilities delegating to FAISS.
     - Exposes index inspection and diagnostics.
+    - Persists snapshots to disk atomically upon document ingestion or index reset.
+    - Restores the vector store index and document ledger on startup.
     """
 
-    def __init__(self, dimension: int = DEFAULT_EMBEDDING_DIMENSION) -> None:
-        """Initializes the VectorStoreService with the configured embedding dimension.
+    def __init__(
+        self,
+        dimension: int = DEFAULT_EMBEDDING_DIMENSION,
+        index_dir: Optional[Union[str, Path]] = DEFAULT_INDEX_DIR,
+    ) -> None:
+        """Initializes the VectorStoreService.
 
         Args:
             dimension: Dimensionality of vector embeddings (default: 384 for all-MiniLM-L6-v2).
+            index_dir: Path to directory for disk persistence. If None, service operates in-memory only.
 
         Raises:
             TypeError: If dimension is not an integer.
@@ -86,6 +119,15 @@ class VectorStoreService:
         self._lock: threading.Lock = threading.Lock()
         # Maps filename -> chunk_count
         self._document_chunk_counts: Dict[str, int] = OrderedDict()
+
+        if index_dir is not None:
+            self.index_dir: Optional[Path] = Path(index_dir)
+            self.snapshots_dir: Optional[Path] = self.index_dir / SNAPSHOTS_DIR_NAME
+            self.current_file: Optional[Path] = self.index_dir / CURRENT_FILE_NAME
+        else:
+            self.index_dir = None
+            self.snapshots_dir = None
+            self.current_file = None
 
     @property
     def total_documents(self) -> int:
@@ -163,13 +205,57 @@ class VectorStoreService:
         with self._lock:
             return clean_name in self._document_chunk_counts
 
+    def _rollback_in_memory(
+        self,
+        clean_name: str,
+        prev_chunk_count: int,
+        prev_index_ntotal: int,
+    ) -> None:
+        """Rolls back newly inserted chunks and FAISS vectors in memory upon failure."""
+        rollback_errors: List[str] = []
+
+        # Roll back chunk metadata if any chunks were appended
+        if len(self._vector_store.chunks) > prev_chunk_count:
+            try:
+                del self._vector_store.chunks[prev_chunk_count:]
+            except Exception as rb_chunk_err:
+                rollback_errors.append(f"chunks rollback failed: {rb_chunk_err}")
+
+        # Roll back FAISS vector index if vectors were added
+        if self._vector_store.index.ntotal > prev_index_ntotal:
+            try:
+                added_ids = np.arange(
+                    prev_index_ntotal,
+                    self._vector_store.index.ntotal,
+                    dtype=np.int64,
+                )
+                self._vector_store.index.remove_ids(added_ids)
+            except Exception as rb_idx_err:
+                rollback_errors.append(f"faiss index rollback failed: {rb_idx_err}")
+
+        # Ensure document tracking ledger is not set
+        self._document_chunk_counts.pop(clean_name, None)
+
+        if rollback_errors:
+            logger.critical(
+                "Critical: Rollback incomplete for document '%s': %s",
+                clean_name,
+                "; ".join(rollback_errors),
+            )
+        else:
+            logger.warning(
+                "Safely rolled back FAISS state for document '%s' after failure.",
+                clean_name,
+            )
+
     def add_document(
         self,
         filename: str,
         chunks: Sequence[TextChunk],
         embeddings: np.ndarray,
     ) -> int:
-        """Adds a document's chunks and embedding vectors into the FAISS vector store.
+        """Adds a document's chunks and embedding vectors into the FAISS vector store
+        and persists the updated snapshot to disk.
 
         Validation pipeline:
         1. Validates and normalizes filename (rejects traversal, non-PDF, directory paths).
@@ -177,8 +263,9 @@ class VectorStoreService:
         3. Rejects duplicate indexing if the document is already indexed.
         4. Validates chunk collection (non-empty, all TextChunk instances, matching filename).
         5. Validates embedding matrix (2D, float32, matching row count, matching dimension, finite).
-        6. Ingests vectors and chunks into FAISSVectorStore with best-effort rollback on failure.
+        6. Ingests vectors and chunks into FAISSVectorStore with rollback on failure.
         7. Records document metadata upon successful ingestion.
+        8. Writes snapshot to disk atomically. If disk write fails, rolls back in-memory additions.
 
         Args:
             filename: Name of the PDF document being indexed.
@@ -192,6 +279,7 @@ class VectorStoreService:
             InvalidDocumentError: If filename or chunk collection is invalid.
             DuplicateDocumentError: If document is already indexed.
             InvalidEmbeddingError: If embedding matrix fails validation.
+            VectorStorePersistenceError: If persistence to disk fails after ingestion.
         """
         clean_name = self.validate_filename(filename)
 
@@ -261,47 +349,27 @@ class VectorStoreService:
 
             try:
                 self._vector_store.add_chunks(chunks, embeddings)
-            except Exception as exc:
-                # Rollback partial FAISS state if any vectors or chunks were added
-                rollback_errors: List[str] = []
-
-                # Roll back chunk metadata if any chunks were appended
-                if len(self._vector_store.chunks) > prev_chunk_count:
-                    try:
-                        del self._vector_store.chunks[prev_chunk_count:]
-                    except Exception as rb_chunk_err:
-                        rollback_errors.append(f"chunks rollback failed: {rb_chunk_err}")
-
-                # Roll back FAISS vector index if vectors were added
-                if self._vector_store.index.ntotal > prev_index_ntotal:
-                    try:
-                        added_ids = np.arange(
-                            prev_index_ntotal,
-                            self._vector_store.index.ntotal,
-                            dtype=np.int64,
-                        )
-                        self._vector_store.index.remove_ids(added_ids)
-                    except Exception as rb_idx_err:
-                        rollback_errors.append(f"faiss index rollback failed: {rb_idx_err}")
-
-                # Ensure document tracking ledger is not set
-                self._document_chunk_counts.pop(clean_name, None)
-
-                if rollback_errors:
-                    logger.critical(
-                        "Critical: Rollback incomplete for document '%s' after insertion failure: %s",
-                        clean_name,
-                        "; ".join(rollback_errors),
-                    )
-                else:
-                    logger.warning(
-                        "Safely rolled back FAISS state for document '%s' after insertion failure.",
-                        clean_name,
-                    )
+            except Exception:
+                self._rollback_in_memory(clean_name, prev_chunk_count, prev_index_ntotal)
                 raise
 
             # 5. Update document-level tracking metadata upon success
             self._document_chunk_counts[clean_name] = chunk_count
+
+            # 6. Auto-persist snapshot to disk if persistence is configured
+            if self.index_dir is not None:
+                try:
+                    self._save_to_disk_unlocked()
+                except Exception as save_err:
+                    self._rollback_in_memory(clean_name, prev_chunk_count, prev_index_ntotal)
+                    logger.error(
+                        "Failed to persist index to disk after adding document '%s': %s",
+                        clean_name,
+                        save_err,
+                    )
+                    raise VectorStorePersistenceError(
+                        f"Failed to persist index after adding document '{clean_name}': {save_err}"
+                    ) from save_err
 
             logger.info(
                 "Indexed document '%s' with %d chunks. Total indexed documents: %d, total chunks: %d",
@@ -336,7 +404,7 @@ class VectorStoreService:
             return self._vector_store.search(query_embedding, top_k=top_k)
 
     def get_status(self) -> Dict[str, Any]:
-        """Returns diagnostic and operational metadata about the in-memory vector store.
+        """Returns diagnostic and operational metadata about the vector store.
 
         Returns:
             Dictionary containing:
@@ -358,12 +426,390 @@ class VectorStoreService:
     def clear(self) -> None:
         """Clears all vectors, chunks, and document tracking metadata from the service.
 
-        Intended for testing and administrative state resets.
+        If persistence is configured, persists an empty snapshot to disk so that
+        the cleared state is preserved across backend restarts.
         """
         with self._lock:
             self._vector_store.clear()
             self._document_chunk_counts.clear()
+
+            if self.index_dir is not None:
+                try:
+                    self._save_to_disk_unlocked()
+                except Exception as exc:
+                    logger.error("Failed to persist empty snapshot after clear: %s", exc)
+                    raise VectorStorePersistenceError(
+                        f"Failed to persist cleared state: {exc}"
+                    ) from exc
+
             logger.info("VectorStoreService in-memory index and metadata have been cleared.")
+
+    # =========================================================================
+    # Disk Persistence Implementation
+    # =========================================================================
+
+    @staticmethod
+    def _generate_generation_id() -> str:
+        """Generates a unique, monotonically increasing snapshot directory identifier."""
+        return f"snapshot-{time.time_ns()}"
+
+    def has_persisted_index(self) -> bool:
+        """Checks if a valid readable persisted index snapshot exists on disk.
+
+        Returns:
+            True if CURRENT exists and references an existing snapshot directory
+            containing index.faiss and metadata.json. False otherwise.
+        """
+        with self._lock:
+            if self.index_dir is None or self.current_file is None or self.snapshots_dir is None:
+                return False
+
+            if not self.current_file.is_file():
+                return False
+
+            try:
+                active_gen = self.current_file.read_text(encoding="utf-8").strip()
+                if not active_gen:
+                    return False
+                snapshot_dir = self.snapshots_dir / active_gen
+                if not snapshot_dir.is_dir():
+                    return False
+                index_file = snapshot_dir / INDEX_FILE_NAME
+                metadata_file = snapshot_dir / METADATA_FILE_NAME
+                return index_file.is_file() and metadata_file.is_file()
+            except Exception:
+                return False
+
+    def save_to_disk(self) -> str:
+        """Persists the current in-memory FAISS index and chunk metadata to disk.
+
+        Thread-safe external entry point.
+
+        Returns:
+            The unique generation identifier of the created snapshot.
+
+        Raises:
+            VectorStorePersistenceError: If index_dir is None or disk persistence fails.
+        """
+        with self._lock:
+            return self._save_to_disk_unlocked()
+
+    def _save_to_disk_unlocked(self) -> str:
+        """Internal worker for saving snapshot to disk. Assumes self._lock is held."""
+        if self.index_dir is None or self.snapshots_dir is None or self.current_file is None:
+            raise VectorStorePersistenceError(
+                "Persistence directory is not configured (index_dir is None)."
+            )
+
+        try:
+            self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+            gen_id = self._generate_generation_id()
+            snapshot_dir = self.snapshots_dir / gen_id
+            snapshot_dir.mkdir(parents=True, exist_ok=False)
+
+            index_file = snapshot_dir / INDEX_FILE_NAME
+            metadata_file = snapshot_dir / METADATA_FILE_NAME
+
+            # 1. Write native FAISS binary index
+            faiss.write_index(self._vector_store.index, str(index_file))
+
+            # 2. Write metadata.json via temporary file and atomic replace
+            metadata_payload = {
+                "version": METADATA_SCHEMA_VERSION,
+                "dimension": self.dimension,
+                "total_chunks": self._vector_store.total_chunks,
+                "total_documents": len(self._document_chunk_counts),
+                "document_chunk_counts": dict(self._document_chunk_counts),
+                "chunks": [chunk.to_dict() for chunk in self._vector_store.chunks],
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "generation_id": gen_id,
+            }
+            tmp_metadata_file = snapshot_dir / f"{METADATA_FILE_NAME}.tmp"
+            with open(tmp_metadata_file, "w", encoding="utf-8") as f:
+                json.dump(metadata_payload, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_metadata_file, metadata_file)
+
+            # 3. Publish CURRENT atomically
+            tmp_current_file = self.index_dir / f"CURRENT.tmp.{os.getpid()}.{gen_id}"
+            with open(tmp_current_file, "w", encoding="utf-8") as f:
+                f.write(gen_id)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_current_file, self.current_file)
+
+            # 4. Prune obsolete snapshots (retaining active + 1 previous backup)
+            self._cleanup_old_snapshots(active_gen=gen_id)
+
+            logger.info(
+                "Successfully persisted vector store snapshot '%s' to '%s'.",
+                gen_id,
+                snapshot_dir,
+            )
+            return gen_id
+
+        except Exception as exc:
+            logger.error("Failed to persist vector store snapshot: %s", exc)
+            if not isinstance(exc, VectorStorePersistenceError):
+                raise VectorStorePersistenceError(f"Persistence error: {exc}") from exc
+            raise
+
+    def _cleanup_old_snapshots(self, active_gen: str) -> None:
+        """Removes obsolete snapshots, retaining active_gen and up to KEEP_PREVIOUS_SNAPSHOTS."""
+        if self.snapshots_dir is None or not self.snapshots_dir.is_dir():
+            return
+
+        try:
+            all_snapshots = [
+                p
+                for p in self.snapshots_dir.iterdir()
+                if p.is_dir() and p.name.startswith("snapshot-")
+            ]
+            all_snapshots.sort(key=lambda p: (p.stat().st_mtime, p.name))
+
+            # Exclude the active snapshot so it is never deleted
+            candidates = [p for p in all_snapshots if p.name != active_gen]
+
+            if len(candidates) > KEEP_PREVIOUS_SNAPSHOTS:
+                to_delete = candidates[:-KEEP_PREVIOUS_SNAPSHOTS]
+                for p in to_delete:
+                    try:
+                        shutil.rmtree(p)
+                        logger.info("Pruned obsolete snapshot '%s'.", p.name)
+                    except Exception as rm_err:
+                        logger.warning(
+                            "Failed to delete obsolete snapshot '%s': %s",
+                            p.name,
+                            rm_err,
+                        )
+        except Exception as exc:
+            logger.warning("Error during snapshot cleanup: %s", exc)
+
+    def load_from_disk(self) -> bool:
+        """Restores the FAISS index and chunk metadata from the active disk snapshot.
+
+        Performs rigorous validation:
+        1. Checks CURRENT file exists and points to a valid snapshot directory.
+        2. Validates presence of index.faiss and metadata.json.
+        3. Parses metadata.json and checks version, dimension, counts.
+        4. Deserializes TextChunk objects and validates chunk lineage.
+        5. Loads FAISS index via faiss.read_index and verifies dimension and vector count.
+        6. Verifies complete count alignment:
+           index.ntotal == len(chunks) == metadata["total_chunks"] == sum(metadata["document_chunk_counts"].values())
+        7. Atomically replaces in-memory state only after all checks pass.
+
+        Returns:
+            True if an index was successfully restored.
+            False if no CURRENT snapshot pointer exists.
+
+        Raises:
+            VectorStorePersistenceError: If snapshot is missing, corrupted, or violates invariants.
+        """
+        with self._lock:
+            return self._load_from_disk_unlocked()
+
+    def _read_and_validate_metadata(
+        self, metadata_path: Path, active_gen: str
+    ) -> Dict[str, Any]:
+        """Reads and validates metadata.json against schema and integrity rules."""
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as f:
+                metadata = json.load(f)
+        except Exception as err:
+            raise VectorStorePersistenceError(
+                f"Failed to parse metadata JSON in snapshot '{active_gen}': {err}"
+            ) from err
+
+        if not isinstance(metadata, dict):
+            raise VectorStorePersistenceError(
+                f"Invalid metadata format in snapshot '{active_gen}': expected JSON object."
+            )
+
+        # Version check
+        version = metadata.get("version")
+        if version != METADATA_SCHEMA_VERSION:
+            raise VectorStorePersistenceError(
+                f"Incompatible snapshot schema version '{version}'. Expected '{METADATA_SCHEMA_VERSION}'."
+            )
+
+        # Dimension check
+        dim = metadata.get("dimension")
+        if dim != self.dimension:
+            raise VectorStorePersistenceError(
+                f"Snapshot embedding dimension ({dim}) does not match service dimension ({self.dimension})."
+            )
+
+        # Counts checks
+        total_chunks = metadata.get("total_chunks")
+        total_documents = metadata.get("total_documents")
+        doc_chunk_counts = metadata.get("document_chunk_counts")
+        raw_chunks = metadata.get("chunks")
+
+        if not isinstance(total_chunks, int) or total_chunks < 0:
+            raise VectorStorePersistenceError(
+                f"Invalid 'total_chunks' value in snapshot '{active_gen}': {total_chunks}."
+            )
+
+        if not isinstance(total_documents, int) or total_documents < 0:
+            raise VectorStorePersistenceError(
+                f"Invalid 'total_documents' value in snapshot '{active_gen}': {total_documents}."
+            )
+
+        if not isinstance(doc_chunk_counts, dict):
+            raise VectorStorePersistenceError(
+                f"Invalid 'document_chunk_counts' in snapshot '{active_gen}': expected dictionary."
+            )
+
+        if not isinstance(raw_chunks, list):
+            raise VectorStorePersistenceError(
+                f"Invalid 'chunks' collection in snapshot '{active_gen}': expected list."
+            )
+
+        if len(doc_chunk_counts) != total_documents:
+            raise VectorStorePersistenceError(
+                f"Mismatch in total_documents ({total_documents}) and ledger entries ({len(doc_chunk_counts)})."
+            )
+
+        sum_chunks = sum(doc_chunk_counts.values())
+        if sum_chunks != total_chunks:
+            raise VectorStorePersistenceError(
+                f"Sum of document chunks ({sum_chunks}) does not match total_chunks ({total_chunks})."
+            )
+
+        if len(raw_chunks) != total_chunks:
+            raise VectorStorePersistenceError(
+                f"Number of serialized chunks ({len(raw_chunks)}) does not match total_chunks ({total_chunks})."
+            )
+
+        return metadata
+
+    def _read_and_validate_faiss_index(
+        self, index_path: Path, expected_chunks: int, active_gen: str
+    ) -> faiss.IndexFlatIP:
+        """Reads and validates the native FAISS index file."""
+        try:
+            loaded_index = faiss.read_index(str(index_path))
+        except Exception as idx_err:
+            raise VectorStorePersistenceError(
+                f"Failed to read FAISS index from '{index_path}': {idx_err}"
+            ) from idx_err
+
+        if loaded_index.d != self.dimension:
+            raise VectorStorePersistenceError(
+                f"Loaded FAISS index dimension ({loaded_index.d}) does not match service dimension ({self.dimension})."
+            )
+
+        if loaded_index.ntotal != expected_chunks:
+            raise VectorStorePersistenceError(
+                f"Loaded FAISS index vector count ({loaded_index.ntotal}) does not match metadata chunk count ({expected_chunks})."
+            )
+
+        return loaded_index
+
+    def _load_from_disk_unlocked(self) -> bool:
+        """Internal worker for loading snapshot from disk. Assumes self._lock is held."""
+        if self.index_dir is None or self.current_file is None or self.snapshots_dir is None:
+            raise VectorStorePersistenceError(
+                "Persistence directory is not configured (index_dir is None)."
+            )
+
+        if not self.current_file.is_file():
+            return False
+
+        try:
+            active_gen = self.current_file.read_text(encoding="utf-8").strip()
+        except Exception as read_err:
+            raise VectorStorePersistenceError(
+                f"Failed to read CURRENT pointer file: {read_err}"
+            ) from read_err
+
+        if not active_gen:
+            raise VectorStorePersistenceError("CURRENT pointer file is empty or invalid.")
+
+        snapshot_dir = self.snapshots_dir / active_gen
+        if not snapshot_dir.is_dir():
+            raise VectorStorePersistenceError(
+                f"Snapshot directory '{active_gen}' referenced by CURRENT does not exist."
+            )
+
+        index_file = snapshot_dir / INDEX_FILE_NAME
+        metadata_file = snapshot_dir / METADATA_FILE_NAME
+
+        if not index_file.is_file():
+            raise VectorStorePersistenceError(
+                f"Index file '{INDEX_FILE_NAME}' missing in snapshot '{active_gen}'."
+            )
+
+        if not metadata_file.is_file():
+            raise VectorStorePersistenceError(
+                f"Metadata file '{METADATA_FILE_NAME}' missing in snapshot '{active_gen}'."
+            )
+
+        # Validate metadata
+        metadata = self._read_and_validate_metadata(metadata_file, active_gen)
+
+        # Deserialize and validate chunks lineage
+        raw_chunks = metadata["chunks"]
+        doc_chunk_counts = metadata["document_chunk_counts"]
+        reconstructed_chunks: List[TextChunk] = []
+
+        for i, c in enumerate(raw_chunks):
+            if not isinstance(c, dict):
+                raise VectorStorePersistenceError(
+                    f"Chunk entry at index {i} is not a valid dictionary in snapshot '{active_gen}'."
+                )
+            try:
+                chunk_obj = TextChunk(**c)
+            except Exception as chunk_err:
+                raise VectorStorePersistenceError(
+                    f"Failed to deserialize TextChunk at index {i} in snapshot '{active_gen}': {chunk_err}"
+                ) from chunk_err
+
+            if chunk_obj.source not in doc_chunk_counts:
+                raise VectorStorePersistenceError(
+                    f"Chunk at index {i} references source document '{chunk_obj.source}' "
+                    f"which is not tracked in document ledger of snapshot '{active_gen}'."
+                )
+
+            reconstructed_chunks.append(chunk_obj)
+
+        # Validate and load FAISS index
+        loaded_index = self._read_and_validate_faiss_index(
+            index_file, metadata["total_chunks"], active_gen
+        )
+
+        # Atomically apply to in-memory state
+        self._vector_store.index = loaded_index
+        self._vector_store.chunks = reconstructed_chunks
+        self._document_chunk_counts = OrderedDict(doc_chunk_counts)
+
+        logger.info(
+            "Successfully restored vector store from snapshot '%s' (%d documents, %d chunks).",
+            active_gen,
+            metadata["total_documents"],
+            metadata["total_chunks"],
+        )
+        return True
+
+    def purge_disk(self) -> None:
+        """Removes all disk persistence files (snapshots and CURRENT).
+
+        Useful for test teardowns and isolated test environments.
+        """
+        with self._lock:
+            if self.index_dir is None:
+                return
+            if self.current_file and self.current_file.is_file():
+                try:
+                    self.current_file.unlink()
+                except Exception as e:
+                    logger.warning("Failed to delete CURRENT file: %s", e)
+            if self.snapshots_dir and self.snapshots_dir.is_dir():
+                try:
+                    shutil.rmtree(self.snapshots_dir)
+                except Exception as e:
+                    logger.warning("Failed to delete snapshots directory: %s", e)
 
 
 # Singleton instance management for FastAPI dependency injection
@@ -371,7 +817,10 @@ _vector_store_service_instance: Optional[VectorStoreService] = None
 _singleton_lock: threading.Lock = threading.Lock()
 
 
-def get_vector_store_service() -> VectorStoreService:
+def get_vector_store_service(
+    dimension: int = DEFAULT_EMBEDDING_DIMENSION,
+    index_dir: Optional[Union[str, Path]] = DEFAULT_INDEX_DIR,
+) -> VectorStoreService:
     """Provides the shared singleton instance of VectorStoreService.
 
     Thread-safe lazy initialization within a single Python process.
@@ -380,18 +829,36 @@ def get_vector_store_service() -> VectorStoreService:
     if _vector_store_service_instance is None:
         with _singleton_lock:
             if _vector_store_service_instance is None:
-                _vector_store_service_instance = VectorStoreService()
+                _vector_store_service_instance = VectorStoreService(
+                    dimension=dimension,
+                    index_dir=index_dir,
+                )
     return _vector_store_service_instance
 
 
-def reset_vector_store_service() -> None:
-    """Resets the singleton instance and clears its state.
+def reset_vector_store_service(purge_disk: bool = False) -> None:
+    """Resets the singleton instance and optionally purges disk files.
 
-    Primarily used for test teardown and isolated test setups.
+    Args:
+        purge_disk: If True, also purges persisted index files from disk.
     """
     global _vector_store_service_instance
     with _singleton_lock:
         if _vector_store_service_instance is not None:
             _vector_store_service_instance.clear()
+            if purge_disk:
+                _vector_store_service_instance.purge_disk()
             _vector_store_service_instance = None
-
+        elif purge_disk:
+            current = DEFAULT_INDEX_DIR / CURRENT_FILE_NAME
+            snapshots = DEFAULT_INDEX_DIR / SNAPSHOTS_DIR_NAME
+            if current.is_file():
+                try:
+                    current.unlink()
+                except Exception:
+                    pass
+            if snapshots.is_dir():
+                try:
+                    shutil.rmtree(snapshots)
+                except Exception:
+                    pass

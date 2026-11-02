@@ -1,13 +1,44 @@
 """FastAPI application for RAG-Based AI Research Assistant."""
 
+from contextlib import asynccontextmanager
+import logging
+from typing import AsyncGenerator
+
 from fastapi import FastAPI
+
 from backend.routers import documents
+from backend.services.vector_store import get_vector_store_service
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    """Manages application lifecycle: restores vector store index on startup."""
+    service = get_vector_store_service()
+    if service.has_persisted_index():
+        try:
+            logger.info("Persisted index found. Restoring vector store from disk...")
+            service.load_from_disk()
+            logger.info(
+                "Restored vector store: %d documents, %d chunks.",
+                service.total_documents,
+                service.total_chunks,
+            )
+        except Exception as exc:
+            logger.critical("Failed to restore vector store index on startup: %s", exc)
+            raise RuntimeError(f"Vector store startup restoration failed: {exc}") from exc
+    else:
+        logger.info("No persisted vector store index found at startup.")
+    yield
+
 
 # Initialize the FastAPI application
 app = FastAPI(
     title="RAG-Based AI Research Assistant",
     description="A grounded academic research assistant powered by RAG and local LLM inference.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # Register routers

@@ -4,8 +4,11 @@ from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
-from typing import List
+from typing import TYPE_CHECKING, List
 import uuid
+
+if TYPE_CHECKING:
+    from src.embedder import Embedder
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 import numpy as np
@@ -32,7 +35,6 @@ from backend.services import (
     get_vector_store_service,
 )
 from src.chunker import DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP, chunk_text
-from src.embedder import Embedder
 from src.pdf_loader import PDFLoaderError, load_pdf
 
 logger = logging.getLogger(__name__)
@@ -53,8 +55,9 @@ def get_uploads_dir() -> Path:
     return DEFAULT_UPLOADS_DIR
 
 
-def get_embedder() -> Embedder:
+def get_embedder():
     """Dependency that provides an Embedder instance."""
+    from src.embedder import Embedder
     return Embedder()
 
 
@@ -388,7 +391,7 @@ def get_indexing_status(
 )
 def search_documents(
     request: SearchRequest,
-    embedder: Embedder = Depends(get_embedder),
+    embedder: "Embedder" = Depends(get_embedder),
     vector_store: VectorStoreService = Depends(get_vector_store),
 ) -> SearchResponse:
     """Performs semantic similarity search against indexed document chunks.
@@ -673,7 +676,7 @@ def embed_document(
         description="Number of chunks processed per embedding forward pass",
     ),
     uploads_dir: Path = Depends(get_uploads_dir),
-    embedder: Embedder = Depends(get_embedder),
+    embedder: "Embedder" = Depends(get_embedder),
 ) -> DocumentEmbedResponse:
     """Extracts text, chunks the document, and generates semantic vector embeddings.
 
@@ -892,7 +895,7 @@ def index_document(
         description="Number of chunks processed per embedding forward pass",
     ),
     uploads_dir: Path = Depends(get_uploads_dir),
-    embedder: Embedder = Depends(get_embedder),
+    embedder: "Embedder" = Depends(get_embedder),
     vector_store: VectorStoreService = Depends(get_vector_store),
 ) -> DocumentIndexResponse:
     """Extracts text, chunks the document, generates embeddings, and indexes them in FAISS.

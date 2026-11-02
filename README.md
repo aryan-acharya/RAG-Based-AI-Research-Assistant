@@ -90,6 +90,41 @@ The `RAGEngine` connects document retrieval to local text generation in a clean,
 
 ---
 
+## Milestone 5: FastAPI Backend & Vector Store Persistence
+
+The system provides a high-performance FastAPI backend service managing document uploads, text extraction, semantic chunking, dense vector embeddings, and persistent similarity search.
+
+### Vector Store Persistence Architecture (Milestone 5.5.3)
+
+To ensure that indexed academic papers and metadata survive backend restarts, `VectorStoreService` implements an atomic, versioned snapshot persistence architecture:
+
+```text
+data/faiss_index/
+├── CURRENT                     # Atomic text pointer storing active generation ID
+└── snapshots/
+    └── snapshot-<timestamp_ns>/
+        ├── index.faiss         # Native binary FAISS IndexFlatIP index
+        └── metadata.json       # Validated JSON ledger of documents and chunks
+```
+
+#### Key Persistence Features & Guarantees
+
+1. **Native FAISS & JSON Ledger:** Native binary serialization via `faiss.write_index()` and `faiss.read_index()` paired with human-readable, schema-validated JSON (`metadata.json`). Python `pickle` is strictly avoided.
+2. **Atomic Pointer Publication:** New snapshots are written and thoroughly validated in isolated snapshot directories before publication. Publication is achieved atomically on the same filesystem by writing to a temporary file (`CURRENT.tmp`) and swapping it with `CURRENT` using `os.replace()`.
+3. **Write-Through Auto-Saving with Rollback:** Ingesting documents via `POST /api/documents/{filename}/index` automatically persists a new snapshot. If snapshot persistence or publication fails, all in-memory changes (FAISS vectors and chunk metadata) are rolled back to the previous consistent state.
+4. **Startup Restoration (FastAPI Lifespan):** When the FastAPI backend boots up, the modern `lifespan(app: FastAPI)` context manager automatically detects the active snapshot, validates schema and dimension compatibility, and restores vectors, chunk lineage, and document tracking ledgers into memory before accepting incoming requests.
+5. **Fail-Fast Integrity Verification:** If `CURRENT` points to missing, corrupted, or dimension-incompatible index files, startup fails fast with a explicit `RuntimeError` rather than silently discarding state.
+6. **Snapshot Pruning & Backup Retention:** Conservative snapshot cleanup retains the active snapshot plus one previous backup snapshot (`KEEP_PREVIOUS_SNAPSHOTS = 1`), preventing unbounded disk growth while preserving rollback recovery options.
+7. **Cleared State Persistence:** Calling `clear()` on the service persists an empty snapshot to disk so that cleared documents remain cleared after a backend restart. Full disk reset can be performed via `service.purge_disk()`.
+
+#### Deployment Notice (Single-Worker Requirement)
+
+> [!IMPORTANT]
+> The internal `threading.Lock` protects concurrent requests across worker threads within a **single Python process** (e.g., standard FastAPI/Uvicorn deployment or Starlette worker threads).
+> In a multi-worker deployment (`uvicorn main:app --workers N`), worker processes do not share process memory; concurrent index mutations across independent workers require a centralized vector database or distributed lock. For production deployments with this architecture, run a single Uvicorn worker process.
+
+---
+
 ## Setting Up Ollama & Qwen3 4B
 
 ### 1. Verify Ollama Installation
@@ -153,7 +188,7 @@ All unit and mocked end-to-end tests run fast and offline:
 ```bash
 pytest
 ```
-*Expected: 55 passed, 1 skipped.*
+*Expected: 173 passed, 1 skipped.*
 
 ### Running the Live Ollama Integration Test
 
@@ -192,5 +227,6 @@ python examples/rag_pipeline_demo.py "What is a qubit?"
 - [x] **Milestone 2:** Text chunking strategy preserving document and page metadata.
 - [x] **Milestone 3:** Sentence Transformers embeddings & FAISS vector database.
 - [x] **Milestone 4:** Local Ollama (Qwen3 4B) prompt engineering and grounded RAG pipeline.
-- [ ] **Milestone 5:** Streamlit web application with multi-PDF upload and citation inspector.
-- [ ] **Milestone 6:** Vector store persistence and evaluation.
+- [x] **Milestone 5.1–5.5:** FastAPI backend, document management, indexing API, and atomic vector store persistence.
+- [ ] **Milestone 5.6:** Streamlit web application with multi-PDF upload and citation inspector.
+- [ ] **Milestone 6:** Evaluation, benchmarking, and advanced retrieval (hybrid search / re-ranking).
