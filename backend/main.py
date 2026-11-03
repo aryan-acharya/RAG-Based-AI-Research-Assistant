@@ -6,7 +6,7 @@ from typing import AsyncGenerator
 
 from fastapi import FastAPI
 
-from backend.routers import documents
+from backend.routers import documents, query
 from backend.services.vector_store import get_vector_store_service
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,7 @@ app = FastAPI(
 
 # Register routers
 app.include_router(documents.router)
+app.include_router(query.router)
 
 
 @app.get("/health", tags=["Health"])

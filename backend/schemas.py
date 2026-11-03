@@ -1,6 +1,6 @@
 """Pydantic schemas for the FastAPI backend."""
 
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -126,4 +126,69 @@ class SearchResponse(BaseModel):
     results: List[SearchResultItem] = Field(
         default_factory=list, description="Ranked list of matching search results"
     )
+
+
+class CitationItem(BaseModel):
+    """Represents a verified document source passage cited in the generated answer."""
+
+    source_id: str = Field(..., description="Stable citation identifier, e.g. 'Source 1'")
+    document: str = Field(..., description="Source document filename")
+    source: str = Field(..., description="Source document filename (alias)")
+    page_number: int = Field(..., description="1-based page number within the original document")
+    chunk_id: str = Field(..., description="Unique chunk identifier")
+    chunk_index: int = Field(default=0, description="Index of chunk within page")
+    text: str = Field(..., description="Text content of the cited passage")
+    score: float = Field(..., description="Cosine similarity score of the chunk")
+
+    @classmethod
+    def from_retrieved_source(cls, src: Any) -> "CitationItem":
+        """Factory method to construct a CitationItem from a RetrievedSource dataclass."""
+        return cls(
+            source_id=src.source_id,
+            document=src.source,
+            source=src.source,
+            page_number=src.page_number,
+            chunk_id=src.chunk_id,
+            chunk_index=getattr(src, "chunk_index", 0),
+            text=src.text,
+            score=float(src.score),
+        )
+
+
+class QueryRequest(BaseModel):
+    """Request schema for RAG question-answering query."""
+
+    question: str = Field(..., min_length=1, description="Question about the indexed PDF documents")
+    top_k: Optional[int] = Field(
+        default=5,
+        ge=1,
+        le=100,
+        description="Maximum number of context chunks to retrieve (1-100)",
+    )
+
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, v: str) -> str:
+        """Reject empty or whitespace-only questions."""
+        if not v or not v.strip():
+            raise ValueError("Question cannot be empty or whitespace-only.")
+        return v.strip()
+
+
+class QueryResponse(BaseModel):
+    """Response schema for grounded RAG question answering."""
+
+    question: str = Field(..., description="The user question that was answered")
+    answer: str = Field(..., description="Generated answer strictly grounded in retrieved passages")
+    citations: List[CitationItem] = Field(
+        default_factory=list,
+        description="Verified subset of source passages explicitly cited in the answer",
+    )
+    retrieved_chunks: List[CitationItem] = Field(
+        default_factory=list,
+        description="Complete list of context chunks retrieved from the vector store",
+    )
+    model: str = Field(..., description="Name of the language model used for generation")
+    total_citations: int = Field(..., description="Total count of verified citations")
+    total_retrieved: int = Field(..., description="Total count of retrieved context chunks")
 

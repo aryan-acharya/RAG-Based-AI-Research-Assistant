@@ -19,10 +19,20 @@ An AI-powered research assistant built using Retrieval-Augmented Generation (RAG
 ```text
 ai-research-assistant/
 │
+├── backend/
+│   ├── main.py             # FastAPI entrypoint with lifespan startup restoration
+│   ├── schemas.py          # Pydantic request/response models
+│   ├── routers/
+│   │   ├── documents.py    # Document upload, indexing, and semantic search endpoints
+│   │   └── query.py        # Grounded RAG question-answering endpoint
+│   └── services/
+│       ├── vector_store.py # Persistent FAISS vector store service
+│       └── query.py        # RAG query service coordinating retrieval and generation
+│
 ├── data/
 │   ├── demo/               # Sample demonstration PDFs
 │   ├── uploads/            # Temporary storage for uploaded PDFs
-│   └── faiss_index/        # Serialized FAISS vector index & metadata
+│   └── faiss_index/        # Serialized FAISS vector index & metadata snapshots
 │
 ├── examples/
 │   └── rag_pipeline_demo.py # Complete end-to-end question-answering CLI demo
@@ -38,11 +48,17 @@ ai-research-assistant/
 │
 ├── tests/
 │   ├── __init__.py
-│   ├── test_pdf_loader.py  # Unit tests for PDF parsing and error handling
-│   ├── test_chunker.py     # Unit tests for text chunking and metadata preservation
-│   ├── test_embedder.py    # Unit tests for embedding generation
-│   ├── test_vector_store.py# Unit tests for FAISS indexing and retrieval
-│   └── test_rag_engine.py  # Unit, e2e, and live integration tests for RAG engine
+│   ├── test_pdf_loader.py             # Unit tests for PDF parsing and error handling
+│   ├── test_chunker.py                # Unit tests for text chunking and metadata preservation
+│   ├── test_embedder.py               # Unit tests for embedding generation
+│   ├── test_vector_store.py           # Unit tests for FAISS indexing and retrieval
+│   ├── test_rag_engine.py             # Unit, e2e, and live integration tests for RAG engine
+│   ├── test_api_documents.py          # Tests for document upload and deletion APIs
+│   ├── test_api_embeddings.py         # Tests for standalone embedding generation API
+│   ├── test_api_indexing.py           # Tests for document indexing and semantic search APIs
+│   ├── test_vector_store_service.py   # Tests for VectorStoreService
+│   ├── test_vector_store_persistence.py # Tests for atomic persistence and restoration
+│   └── test_api_query.py              # Tests for grounded RAG query API and citations
 │
 ├── requirements.txt        # Project dependencies (including ollama)
 └── README.md               # Project documentation
@@ -123,6 +139,69 @@ data/faiss_index/
 > The internal `threading.Lock` protects concurrent requests across worker threads within a **single Python process** (e.g., standard FastAPI/Uvicorn deployment or Starlette worker threads).
 > In a multi-worker deployment (`uvicorn main:app --workers N`), worker processes do not share process memory; concurrent index mutations across independent workers require a centralized vector database or distributed lock. For production deployments with this architecture, run a single Uvicorn worker process.
 
+### Grounded RAG Query API (Milestone 5.6)
+
+The RAG Query API (`POST /api/query`) connects semantic vector retrieval directly to local LLM generation, providing grounded answers strictly substantiated by retrieved passages from uploaded and indexed PDFs.
+
+#### API Endpoint
+
+`POST /api/query`
+
+**Request Body (`QueryRequest`):**
+```json
+{
+  "question": "What is quantum entanglement and how does it relate to Bell inequalities?",
+  "top_k": 5
+}
+```
+
+- `question` (string, required): Non-empty, non-whitespace user question.
+- `top_k` (integer, optional, default: 5, range: 1–100): Number of relevant document chunks to retrieve for LLM synthesis.
+
+**Response Body (`QueryResponse`):**
+```json
+{
+  "question": "What is quantum entanglement and how does it relate to Bell inequalities?",
+  "answer": "Quantum entanglement is a physical phenomenon where pairs of particles interact such that their quantum states cannot be described independently [Source 1]. This behavior violates classical local realism as demonstrated by Bell inequality experiments [Source 2].",
+  "model": "qwen3:4b",
+  "total_citations": 2,
+  "citations": [
+    {
+      "source_id": "Source 1",
+      "document": "quantum_mechanics.pdf",
+      "source": "quantum_mechanics.pdf",
+      "page_number": 3,
+      "chunk_id": "quantum_mechanics.pdf_p3_c0",
+      "chunk_index": 0,
+      "text": "Quantum entanglement is a physical phenomenon...",
+      "score": 0.8842
+    },
+    {
+      "source_id": "Source 2",
+      "document": "bell_tests.pdf",
+      "source": "bell_tests.pdf",
+      "page_number": 12,
+      "chunk_id": "bell_tests.pdf_p12_c1",
+      "chunk_index": 1,
+      "text": "Violations of Bell inequalities demonstrate...",
+      "score": 0.8219
+    }
+  ],
+  "total_retrieved": 5,
+  "retrieved_chunks": [ ... ]
+}
+```
+
+#### Grounding & Citation Integrity Guarantees
+
+1. **Strict Context Injection:** Passages retrieved from `VectorStoreService` are passed to `RAGEngine` with explicit source identifiers (`[Source 1]`, `[Source 2]`, ...).
+2. **Anti-Fabrication Citation Resolution:** The LLM's citations are parsed and resolved strictly against the retrieved chunk set via `RAGEngine.resolve_citations()`. If the LLM produces a hallucinated citation (e.g. referencing `[Source 99]`), it is filtered out. Only verified sources with full provenance (document filename, 1-based page number, chunk ID, chunk index, text, and cosine similarity score) are returned.
+3. **Graceful Empty State Handling:** When no documents have been indexed or no passages match the query, the API returns an honest grounded answer with 0 citations and 0 retrieved chunks without failing or invoking the LLM runtime.
+4. **Resilient Error Responses:**
+   - `400 / 422`: Empty/whitespace questions or invalid `top_k` parameter values.
+   - `503 Service Unavailable`: Ollama service offline (`QueryOllamaConnectionError`) or requested model not pulled (`QueryOllamaModelNotFoundError`).
+   - `500 Internal Server Error`: Unexpected internal generation, search, or embedding errors.
+
 ---
 
 ## Setting Up Ollama & Qwen3 4B
@@ -188,7 +267,7 @@ All unit and mocked end-to-end tests run fast and offline:
 ```bash
 pytest
 ```
-*Expected: 173 passed, 1 skipped.*
+*Expected: 196 passed, 2 skipped.*
 
 ### Running the Live Ollama Integration Test
 
@@ -228,5 +307,6 @@ python examples/rag_pipeline_demo.py "What is a qubit?"
 - [x] **Milestone 3:** Sentence Transformers embeddings & FAISS vector database.
 - [x] **Milestone 4:** Local Ollama (Qwen3 4B) prompt engineering and grounded RAG pipeline.
 - [x] **Milestone 5.1–5.5:** FastAPI backend, document management, indexing API, and atomic vector store persistence.
-- [ ] **Milestone 5.6:** Streamlit web application with multi-PDF upload and citation inspector.
+- [x] **Milestone 5.6:** Grounded RAG Query API with verified citation resolution (`POST /api/query`).
+- [ ] **Milestone 5.7:** Streamlit web application with multi-PDF upload and citation inspector.
 - [ ] **Milestone 6:** Evaluation, benchmarking, and advanced retrieval (hybrid search / re-ranking).

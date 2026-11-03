@@ -1,5 +1,14 @@
 """Backend services package."""
 
+from backend.services.query import (
+    InvalidQueryError,
+    QueryOllamaConnectionError,
+    QueryOllamaModelNotFoundError,
+    QueryService,
+    QueryServiceError,
+    get_query_service,
+    reset_query_service,
+)
 from backend.services.vector_store import (
     DuplicateDocumentError,
     InvalidDocumentError,
@@ -18,5 +27,12 @@ __all__ = [
     "InvalidEmbeddingError",
     "VectorStorePersistenceError",
     "get_vector_store_service",
+    "QueryService",
+    "QueryServiceError",
+    "InvalidQueryError",
+    "QueryOllamaConnectionError",
+    "QueryOllamaModelNotFoundError",
+    "get_query_service",
+    "reset_query_service",
 ]
 
