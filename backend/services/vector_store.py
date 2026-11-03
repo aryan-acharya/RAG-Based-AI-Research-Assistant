@@ -381,6 +381,72 @@ class VectorStoreService:
 
             return chunk_count
 
+    def remove_document(self, filename: str) -> bool:
+        """Removes an indexed document and its chunks from the FAISS vector store,
+        and persists the updated snapshot to disk.
+
+        Args:
+            filename: Name of the PDF file to remove.
+
+        Returns:
+            True if the document was found and removed, False if it was not indexed.
+
+        Raises:
+            InvalidDocumentError: If the filename is invalid.
+            VectorStorePersistenceError: If snapshot persistence fails.
+        """
+        clean_name = self.validate_filename(filename)
+
+        with self._lock:
+            if clean_name not in self._document_chunk_counts:
+                return False
+
+            # Identify all chunk indices belonging to this document
+            ids_to_remove = [
+                idx
+                for idx, chunk in enumerate(self._vector_store.chunks)
+                if chunk.source == clean_name
+            ]
+
+            if ids_to_remove:
+                # Remove from FAISS index (IndexFlatIP shifts remaining vector indices)
+                remove_arr = np.array(ids_to_remove, dtype=np.int64)
+                self._vector_store.index.remove_ids(remove_arr)
+
+                # Remove from chunk metadata list while preserving relative order
+                remove_set = set(ids_to_remove)
+                self._vector_store.chunks = [
+                    chunk
+                    for idx, chunk in enumerate(self._vector_store.chunks)
+                    if idx not in remove_set
+                ]
+
+            # Remove from document tracking ledger
+            del self._document_chunk_counts[clean_name]
+
+            # Auto-persist updated snapshot to disk if persistence is configured
+            if self.index_dir is not None:
+                try:
+                    self._save_to_disk_unlocked()
+                except Exception as save_err:
+                    logger.error(
+                        "Failed to persist index after removing document '%s': %s",
+                        clean_name,
+                        save_err,
+                    )
+                    raise VectorStorePersistenceError(
+                        f"Failed to persist index after removing document '{clean_name}': {save_err}"
+                    ) from save_err
+
+            logger.info(
+                "Removed document '%s' (%d chunks). Remaining documents: %d, remaining chunks: %d",
+                clean_name,
+                len(ids_to_remove),
+                len(self._document_chunk_counts),
+                self._vector_store.total_chunks,
+            )
+            return True
+
     def search(
         self,
         query_embedding: np.ndarray,

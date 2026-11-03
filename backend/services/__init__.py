@@ -17,6 +17,7 @@ from backend.services.vector_store import (
     VectorStoreService,
     VectorStoreServiceError,
     get_vector_store_service,
+    reset_vector_store_service,
 )
 
 __all__ = [
@@ -27,6 +28,7 @@ __all__ = [
     "InvalidEmbeddingError",
     "VectorStorePersistenceError",
     "get_vector_store_service",
+    "reset_vector_store_service",
     "QueryService",
     "QueryServiceError",
     "InvalidQueryError",

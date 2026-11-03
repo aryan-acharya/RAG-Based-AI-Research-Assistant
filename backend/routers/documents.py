@@ -472,13 +472,16 @@ def search_documents(
 def delete_document(
     filename: str,
     uploads_dir: Path = Depends(get_uploads_dir),
+    vector_store: VectorStoreService = Depends(get_vector_store),
 ) -> DeleteResponse:
-    """Deletes a selected PDF document from the uploads storage.
+    """Deletes a selected PDF document from the uploads storage and vector store.
 
     Guarantees:
     - Rejects path traversal characters.
     - Prevents deletion of files outside the uploads directory.
     - Returns HTTP 404 if file does not exist.
+    - If document was indexed in vector store, evicts its vectors and chunk metadata,
+      and persists the updated snapshot to disk.
     """
     clean_name = _sanitize_filename(filename)
 
@@ -507,6 +510,11 @@ def delete_document(
 
     target_path.unlink()
     logger.info("Deleted document '%s' from uploads storage", clean_name)
+
+    # Evict from vector store and persist updated snapshot if document was indexed
+    if vector_store.is_document_indexed(clean_name):
+        vector_store.remove_document(clean_name)
+        logger.info("Evicted document '%s' from vector store and persisted snapshot", clean_name)
 
     return DeleteResponse(
         message=f"Document '{clean_name}' deleted successfully.",

@@ -58,7 +58,8 @@ ai-research-assistant/
 │   ├── test_api_indexing.py           # Tests for document indexing and semantic search APIs
 │   ├── test_vector_store_service.py   # Tests for VectorStoreService
 │   ├── test_vector_store_persistence.py # Tests for atomic persistence and restoration
-│   └── test_api_query.py              # Tests for grounded RAG query API and citations
+│   ├── test_api_query.py              # Tests for grounded RAG query API and citations
+│   └── test_backend_integration.py    # Complete end-to-end backend integration tests
 │
 ├── requirements.txt        # Project dependencies (including ollama)
 └── README.md               # Project documentation
@@ -202,6 +203,60 @@ The RAG Query API (`POST /api/query`) connects semantic vector retrieval directl
    - `503 Service Unavailable`: Ollama service offline (`QueryOllamaConnectionError`) or requested model not pulled (`QueryOllamaModelNotFoundError`).
    - `500 Internal Server Error`: Unexpected internal generation, search, or embedding errors.
 
+### Complete Backend Integration & End-to-End Workflow (Milestone 5.7)
+
+The backend integrates document ingestion, semantic chunking, embedding generation, persistent vector search, and grounded LLM generation into a unified end-to-end pipeline:
+
+```
+[1. Upload PDF] ────────► Validates %PDF- header, file size <= 25MB, saves to data/uploads/
+       │
+[2. Extract & Chunk] ───► Page-by-page text extraction with sliding-window chunking
+       │
+[3. Generate Vectors] ──► 384-d L2-normalized embeddings via all-MiniLM-L6-v2
+       │
+[4. Index in FAISS] ────► Atomic insertion into IndexFlatIP and versioned disk snapshot
+       │
+[5. Semantic Search] ───► Top-K cosine similarity retrieval over chunk embeddings
+       │
+[6. RAG Query API] ─────► Grounded answer generation via Qwen3 4B + citation verification
+       │
+[7. Document Deletion] ─► Removes PDF from disk and evicts vectors from FAISS + disk snapshot
+       │
+[8. Restart Recovery] ──► FastAPI lifespan automatically restores index snapshot on startup
+```
+
+#### Complete API Endpoint Reference
+
+| Method | Endpoint | Request Model | Response Model | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/health` | — | `dict` | Service health status and version |
+| `POST` | `/api/documents/upload` | `multipart/form-data` | `UploadResponse` (201) | Upload and validate PDF document |
+| `GET` | `/api/documents` | — | `DocumentListResponse` (200) | List all uploaded documents with metadata |
+| `DELETE` | `/api/documents/{filename}` | — | `DeleteResponse` (200) | Delete document and evict chunks from vector store |
+| `POST` | `/api/documents/{filename}/process` | Query params | `ProcessDocumentResponse` (200) | Extract text and compute overlapping chunks |
+| `POST` | `/api/documents/{filename}/embed` | Query params | `DocumentEmbedResponse` (200) | Generate vector embeddings for validation |
+| `POST` | `/api/documents/{filename}/index` | Query params | `DocumentIndexResponse` (200) | Index document into FAISS & save disk snapshot |
+| `GET` | `/api/documents/index/status` | — | `IndexStatusResponse` (200) | Diagnostic counts and indexed document list |
+| `POST` | `/api/documents/search` | `SearchRequest` (JSON) | `SearchResponse` (200) | Semantic similarity search over indexed chunks |
+| `POST` | `/api/query` | `QueryRequest` (JSON) | `QueryResponse` (200) | Grounded question-answering with citations |
+
+#### Document Deletion & Vector Store Consistency
+
+Deleting a document via `DELETE /api/documents/{filename}`:
+1. Deletes the physical PDF file from `data/uploads/`.
+2. Automatically evicts the document's vector embeddings from `FAISSVectorStore` (`IndexFlatIP.remove_ids()`).
+3. Prunes chunk metadata while preserving relative index alignment.
+4. Updates the document ledger and persists a new atomic snapshot to disk.
+5. Enables immediate re-uploading and re-indexing of the same filename without `409 Conflict` errors.
+
+#### Running the Backend Server
+
+Start the FastAPI application with Uvicorn:
+```bash
+uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+```
+Interactive OpenAPI documentation will be accessible at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+
 ---
 
 ## Setting Up Ollama & Qwen3 4B
@@ -267,7 +322,7 @@ All unit and mocked end-to-end tests run fast and offline:
 ```bash
 pytest
 ```
-*Expected: 196 passed, 2 skipped.*
+*Expected: 205 passed, 3 skipped.*
 
 ### Running the Live Ollama Integration Test
 
@@ -308,5 +363,6 @@ python examples/rag_pipeline_demo.py "What is a qubit?"
 - [x] **Milestone 4:** Local Ollama (Qwen3 4B) prompt engineering and grounded RAG pipeline.
 - [x] **Milestone 5.1–5.5:** FastAPI backend, document management, indexing API, and atomic vector store persistence.
 - [x] **Milestone 5.6:** Grounded RAG Query API with verified citation resolution (`POST /api/query`).
-- [ ] **Milestone 5.7:** Streamlit web application with multi-PDF upload and citation inspector.
+- [x] **Milestone 5.7:** Complete backend integration and end-to-end validation.
+- [ ] **Milestone 5.8:** Streamlit web application with multi-PDF upload and citation inspector.
 - [ ] **Milestone 6:** Evaluation, benchmarking, and advanced retrieval (hybrid search / re-ranking).
