@@ -7,3 +7,14 @@ data/faiss_index/*
 data/demo/*
 !data/uploads/.gitkeep
 !data/faiss_index/.gitkeep
+
+# Node & Next.js
+node_modules/
+.next/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+*.tsbuildinfo
+frontend/next-env.d.ts
+.env*.local
+frontend/.env*.local

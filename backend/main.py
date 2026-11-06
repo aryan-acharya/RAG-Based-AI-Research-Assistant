@@ -5,6 +5,7 @@ import logging
 from typing import AsyncGenerator
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from backend.routers import documents, query
 from backend.services.vector_store import get_vector_store_service
@@ -39,6 +40,15 @@ app = FastAPI(
     description="A grounded academic research assistant powered by RAG and local LLM inference.",
     version="1.0.0",
     lifespan=lifespan,
+)
+
+# Enable CORS for frontend web clients
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # Register routers
