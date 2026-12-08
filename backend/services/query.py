@@ -1,28 +1,34 @@
-"""Query Service Module for Grounded RAG Question Answering (Milestone 5.6).
+"""Query Service Module for Grounded RAG Question Answering.
 
 Coordinates query validation, query embedding, thread-safe vector retrieval
 from VectorStoreService, grounded prompt construction, local LLM generation via
-Ollama (Qwen3 4B), and citation verification.
+Ollama (Qwen3 4B), citation verification, and per-stage performance telemetry.
 """
 
 import logging
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Union
+import time
+from typing import Any, Dict, List, Optional
+import uuid
 
 from backend.services.vector_store import VectorStoreService, get_vector_store_service
+from src.embedder import get_shared_embedder
 from src.rag_engine import (
+    DEFAULT_KEEP_ALIVE,
     DEFAULT_MODEL_NAME,
     DEFAULT_OLLAMA_HOST,
+    DEFAULT_OLLAMA_TIMEOUT,
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_K,
     OllamaConnectionError,
     OllamaModelNotFoundError,
+    OllamaTimeoutError,
     RAGEngine,
     RAGEngineError,
     RAGResponse,
     RetrievedSource,
-    format_context_passages,
+    check_ollama_diagnostics,
     resolve_citations,
 )
 
@@ -49,11 +55,17 @@ class QueryOllamaModelNotFoundError(QueryServiceError):
     pass
 
 
+class QueryOllamaTimeoutError(QueryServiceError):
+    """Raised when Ollama generation exceeds the configured timeout."""
+    pass
+
+
 class QueryService:
     """Service orchestrating grounded RAG query processing.
 
     Coordinates retrieval from the persistent VectorStoreService, builds
-    grounded prompts, calls local Ollama models, and verifies citations.
+    grounded prompts, calls local Ollama models, verifies citations, and
+    instruments each pipeline stage.
     """
 
     def __init__(
@@ -67,21 +79,9 @@ class QueryService:
         top_k: int = DEFAULT_TOP_K,
         system_prompt: Optional[str] = None,
         generation_options: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+        keep_alive: Optional[str] = None,
     ) -> None:
-        """Initializes the QueryService.
-
-        Args:
-            vector_store_service: VectorStoreService instance. If None, resolves
-                the global singleton via get_vector_store_service().
-            embedder: Optional Embedder instance. If None, lazily initialized on demand.
-            model_name: Name of the Ollama model (default: 'qwen3:4b').
-            ollama_host: URL of the Ollama server (default: 'http://localhost:11434').
-            client: Optional pre-configured Ollama client or mock.
-            temperature: LLM temperature (default: 0.0 for factual grounding).
-            top_k: Default number of top passages to retrieve (default: 5).
-            system_prompt: Optional custom system instructions.
-            generation_options: Optional additional options for Ollama generation.
-        """
         if not isinstance(model_name, str) or not model_name.strip():
             raise ValueError("model_name must be a non-empty string.")
         if not isinstance(top_k, int) or top_k <= 0:
@@ -98,6 +98,10 @@ class QueryService:
         self.top_k: int = top_k
         self.system_prompt: str = system_prompt or DEFAULT_SYSTEM_PROMPT
         self.generation_options: Dict[str, Any] = generation_options or {}
+        self.timeout: float = DEFAULT_OLLAMA_TIMEOUT if timeout is None else float(timeout)
+        self.keep_alive: str = keep_alive or DEFAULT_KEEP_ALIVE
+        self._rag_engine_cache: Optional[RAGEngine] = None
+        self._engine_lock = threading.Lock()
 
     def _get_vector_store_service(self) -> VectorStoreService:
         """Resolves the VectorStoreService instance."""
@@ -106,59 +110,58 @@ class QueryService:
         return get_vector_store_service()
 
     def _get_embedder(self) -> Any:
-        """Lazily resolves the Embedder instance to avoid cold-start overhead."""
+        """Lazily resolves the shared Embedder instance to avoid cold-start overhead."""
         if self._embedder is not None:
             return self._embedder
-        from src.embedder import Embedder
-        self._embedder = Embedder()
+        self._embedder = get_shared_embedder()
         return self._embedder
 
     def _get_rag_engine(self) -> RAGEngine:
-        """Instantiates an configured RAGEngine referencing the underlying FAISS store."""
+        """Returns a configured RAGEngine referencing the current FAISS vector store."""
         vector_store_svc = self._get_vector_store_service()
         embedder = self._get_embedder()
-        return RAGEngine(
-            vector_store=vector_store_svc._vector_store,
-            embedder=embedder,
-            model_name=self.model_name,
+        with self._engine_lock:
+            if (
+                self._rag_engine_cache is None
+                or self._rag_engine_cache.vector_store is not vector_store_svc._vector_store
+                or self._rag_engine_cache.embedder is not embedder
+            ):
+                self._rag_engine_cache = RAGEngine(
+                    vector_store=vector_store_svc._vector_store,
+                    embedder=embedder,
+                    model_name=self.model_name,
+                    ollama_host=self.ollama_host,
+                    client=self._client,
+                    temperature=self.temperature,
+                    top_k=self.top_k,
+                    system_prompt=self.system_prompt,
+                    generation_options=self.generation_options,
+                    timeout=self.timeout,
+                    keep_alive=self.keep_alive,
+                )
+            return self._rag_engine_cache
+
+    def get_diagnostics(self, test_generation: bool = False) -> Dict[str, Any]:
+        """Returns diagnostics for Ollama availability, model presence, and optional generation."""
+        return check_ollama_diagnostics(
             ollama_host=self.ollama_host,
-            client=self._client,
-            temperature=self.temperature,
-            top_k=self.top_k,
-            system_prompt=self.system_prompt,
-            generation_options=self.generation_options,
+            model_name=self.model_name,
+            run_generation_test=test_generation,
         )
 
     def query(
         self,
         question: str,
         top_k: Optional[int] = None,
+        request_id: Optional[str] = None,
     ) -> RAGResponse:
-        """Executes a grounded RAG query over indexed document passages.
+        """Executes a grounded RAG query over indexed document passages with stage timing."""
+        corr_id = request_id or uuid.uuid4().hex[:12]
+        t_total = time.perf_counter()
+        timings: Dict[str, float] = {}
 
-        Pipeline:
-        1. Validates user question and top_k.
-        2. Inspects vector store chunk count. If empty, returns grounded explanation.
-        3. Retrieves relevant chunks via Embedder and FAISS under service lock.
-        4. If zero chunks match, returns grounded explanation.
-        5. Formats grounded prompt with structured context passages.
-        6. Queries local Ollama model outside the lock.
-        7. Resolves verified citations against genuine retrieved passages.
-
-        Args:
-            question: The research question string.
-            top_k: Optional override for the number of chunks to retrieve.
-
-        Returns:
-            RAGResponse containing generated answer, verified source citations,
-            and model name.
-
-        Raises:
-            InvalidQueryError: If question is empty or whitespace-only, or top_k is invalid.
-            QueryOllamaConnectionError: If the Ollama server is unreachable.
-            QueryOllamaModelNotFoundError: If the configured model is not installed.
-            QueryServiceError: If an error occurs during retrieval or generation.
-        """
+        # Stage 1: Request & Query Validation
+        t_val = time.perf_counter()
         if not isinstance(question, str):
             raise InvalidQueryError(f"Question must be a string, got {type(question).__name__}.")
 
@@ -169,12 +172,26 @@ class QueryService:
         effective_top_k = self.top_k if top_k is None else top_k
         if not isinstance(effective_top_k, int) or effective_top_k <= 0:
             raise InvalidQueryError(f"top_k must be a positive integer, got {effective_top_k}.")
+        timings["validation_ms"] = round((time.perf_counter() - t_val) * 1000, 2)
+
+        logger.info(
+            "[%s] Query received: question_len=%d top_k=%d model=%s",
+            corr_id,
+            len(cleaned_question),
+            effective_top_k,
+            self.model_name,
+        )
 
         vector_store_svc = self._get_vector_store_service()
 
-        # Guard: empty vector store
+        # Guard: empty vector store (avoid unnecessary embedding / Ollama calls)
         if vector_store_svc.total_chunks == 0:
-            logger.warning("Query received but vector store contains zero chunks.")
+            timings["total_ms"] = round((time.perf_counter() - t_total) * 1000, 2)
+            logger.warning(
+                "[%s] Query short-circuited: vector store has 0 chunks (total_ms=%.2f).",
+                corr_id,
+                timings["total_ms"],
+            )
             return RAGResponse(
                 question=cleaned_question,
                 answer=(
@@ -185,17 +202,23 @@ class QueryService:
                 model=self.model_name,
                 cited_sources=[],
                 raw_prompt=None,
+                timings_ms=timings,
+                request_id=corr_id,
             )
 
+        # Stage 2 & 3: Query Embedding + FAISS Retrieval
         embedder = self._get_embedder()
-
-        # Thread-safe retrieval under lock to avoid racing concurrent ingestion/clear
         try:
+            t_emb = time.perf_counter()
+            query_vec = embedder.embed_query(cleaned_question)
+            timings["embedding_ms"] = round((time.perf_counter() - t_emb) * 1000, 2)
+
+            t_ret = time.perf_counter()
             with vector_store_svc._lock:
-                query_vec = embedder.embed_query(cleaned_question)
                 search_results = vector_store_svc._vector_store.search(
                     query_vec, top_k=effective_top_k
                 )
+            timings["retrieval_ms"] = round((time.perf_counter() - t_ret) * 1000, 2)
 
             sources: List[RetrievedSource] = []
             for idx, sr in enumerate(search_results, start=1):
@@ -211,12 +234,26 @@ class QueryService:
                     )
                 )
         except Exception as exc:
-            logger.error("Retrieval failed during query embedding or vector search: %s", exc, exc_info=True)
+            logger.error(
+                "[%s] Retrieval failed during query embedding or vector search: %s",
+                corr_id,
+                exc,
+                exc_info=True,
+            )
             raise QueryServiceError(f"Retrieval failed: {exc}") from exc
+
+        logger.info(
+            "[%s] Retrieval complete: embedding_ms=%.2f retrieval_ms=%.2f retrieved_chunks=%d",
+            corr_id,
+            timings["embedding_ms"],
+            timings["retrieval_ms"],
+            len(sources),
+        )
 
         # Guard: zero matching passages retrieved
         if not sources:
-            logger.info("No matching passages found for query: %s", cleaned_question)
+            timings["total_ms"] = round((time.perf_counter() - t_total) * 1000, 2)
+            logger.info("[%s] No matching passages found (total_ms=%.2f).", corr_id, timings["total_ms"])
             return RAGResponse(
                 question=cleaned_question,
                 answer="No relevant document passages were found to answer your question.",
@@ -224,15 +261,31 @@ class QueryService:
                 model=self.model_name,
                 cited_sources=[],
                 raw_prompt=None,
+                timings_ms=timings,
+                request_id=corr_id,
             )
 
-        # Build grounded prompt
+        # Stage 4: Grounded Prompt Construction
+        t_ctx = time.perf_counter()
         rag_engine = self._get_rag_engine()
         prompt = rag_engine.construct_prompt(cleaned_question, sources)
+        timings["context_ms"] = round((time.perf_counter() - t_ctx) * 1000, 2)
 
-        # Call Ollama outside the lock
+        logger.info(
+            "[%s] Context prepared: context_ms=%.2f prompt_chars=%d",
+            corr_id,
+            timings["context_ms"],
+            len(prompt),
+        )
+
+        # Stage 5: Ollama Generation (outside vector store lock)
         try:
-            generated_answer = rag_engine._call_ollama(prompt)
+            generated_answer, ollama_metrics = rag_engine._call_ollama_with_metrics(
+                prompt, request_id=corr_id
+            )
+            timings.update(ollama_metrics)
+        except OllamaTimeoutError as exc:
+            raise QueryOllamaTimeoutError(str(exc)) from exc
         except OllamaConnectionError as exc:
             raise QueryOllamaConnectionError(str(exc)) from exc
         except OllamaModelNotFoundError as exc:
@@ -240,15 +293,38 @@ class QueryService:
         except RAGEngineError as exc:
             raise QueryServiceError(str(exc)) from exc
         except Exception as exc:
-            logger.error("Unexpected error during language model generation: %s", exc, exc_info=True)
+            logger.error(
+                "[%s] Unexpected error during language model generation: %s",
+                corr_id,
+                exc,
+                exc_info=True,
+            )
             raise QueryServiceError(f"Language model generation failed: {exc}") from exc
+
+        # Stage 6: Citation Resolution & Verification
+        t_cit = time.perf_counter()
+        cited_sources = resolve_citations(generated_answer, sources)
+        timings["citation_ms"] = round((time.perf_counter() - t_cit) * 1000, 2)
+        timings["total_ms"] = round((time.perf_counter() - t_total) * 1000, 2)
+
+        logger.info(
+            "[%s] Query finished: ollama_ms=%.2f citation_ms=%.2f cited=%d total_ms=%.2f",
+            corr_id,
+            timings.get("ollama_roundtrip_ms", 0.0),
+            timings["citation_ms"],
+            len(cited_sources),
+            timings["total_ms"],
+        )
 
         return RAGResponse(
             question=cleaned_question,
             answer=generated_answer,
             sources=sources,
             model=self.model_name,
+            cited_sources=cited_sources,
             raw_prompt=prompt,
+            timings_ms=timings,
+            request_id=corr_id,
         )
 
 
@@ -264,10 +340,7 @@ def get_query_service(
     ollama_host: Optional[str] = None,
     client: Optional[Any] = None,
 ) -> QueryService:
-    """Provides the shared singleton instance of QueryService.
-
-    Thread-safe lazy initialization within a single Python process.
-    """
+    """Provides the shared singleton instance of QueryService."""
     global _query_service_instance
     if _query_service_instance is None:
         with _query_service_lock:
@@ -287,4 +360,3 @@ def reset_query_service() -> None:
     global _query_service_instance
     with _query_service_lock:
         _query_service_instance = None
-

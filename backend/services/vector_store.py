@@ -883,21 +883,25 @@ _vector_store_service_instance: Optional[VectorStoreService] = None
 _singleton_lock: threading.Lock = threading.Lock()
 
 
+_UNSET_INDEX_DIR: Any = object()
+
+
 def get_vector_store_service(
     dimension: int = DEFAULT_EMBEDDING_DIMENSION,
-    index_dir: Optional[Union[str, Path]] = DEFAULT_INDEX_DIR,
+    index_dir: Optional[Union[str, Path]] = _UNSET_INDEX_DIR,
 ) -> VectorStoreService:
     """Provides the shared singleton instance of VectorStoreService.
 
     Thread-safe lazy initialization within a single Python process.
     """
     global _vector_store_service_instance
+    resolved_dir = DEFAULT_INDEX_DIR if index_dir is _UNSET_INDEX_DIR else index_dir
     if _vector_store_service_instance is None:
         with _singleton_lock:
             if _vector_store_service_instance is None:
                 _vector_store_service_instance = VectorStoreService(
                     dimension=dimension,
-                    index_dir=index_dir,
+                    index_dir=resolved_dir,
                 )
     return _vector_store_service_instance
 

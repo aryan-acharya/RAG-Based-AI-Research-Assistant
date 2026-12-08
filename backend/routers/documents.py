@@ -56,9 +56,9 @@ def get_uploads_dir() -> Path:
 
 
 def get_embedder():
-    """Dependency that provides an Embedder instance."""
-    from src.embedder import Embedder
-    return Embedder()
+    """Dependency that provides the shared Embedder singleton."""
+    from src.embedder import get_shared_embedder
+    return get_shared_embedder()
 
 
 def get_vector_store() -> VectorStoreService:

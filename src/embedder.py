@@ -6,6 +6,7 @@ using Sentence Transformers.
 
 from functools import lru_cache
 import logging
+import threading
 from typing import Any, List, Optional, Sequence, Union
 
 import numpy as np
@@ -142,3 +143,31 @@ class Embedder:
         )
 
         return np.ascontiguousarray(embedding, dtype=np.float32)
+
+
+_shared_embedder_instance: Optional[Embedder] = None
+_shared_embedder_lock = threading.Lock()
+
+
+def get_shared_embedder(
+    model_name: str = DEFAULT_MODEL_NAME,
+    normalize: bool = True,
+    device: Optional[str] = None,
+) -> Embedder:
+    """Returns a thread-safe shared Embedder singleton for the default configuration."""
+    global _shared_embedder_instance
+    if (
+        model_name == DEFAULT_MODEL_NAME
+        and normalize is True
+        and device is None
+    ):
+        if _shared_embedder_instance is None:
+            with _shared_embedder_lock:
+                if _shared_embedder_instance is None:
+                    _shared_embedder_instance = Embedder(
+                        model_name=model_name,
+                        normalize=normalize,
+                        device=device,
+                    )
+        return _shared_embedder_instance
+    return Embedder(model_name=model_name, normalize=normalize, device=device)

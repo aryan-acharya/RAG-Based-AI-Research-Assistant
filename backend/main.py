@@ -2,9 +2,10 @@
 
 from contextlib import asynccontextmanager
 import logging
+import os
 from pathlib import Path
 import sys
-from typing import AsyncGenerator
+from typing import AsyncGenerator, List
 
 # Ensure repository root is on sys.path so backend and src packages can be imported
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -17,7 +18,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.routers import documents, query
 from backend.services.vector_store import get_vector_store_service
 
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+
 logger = logging.getLogger(__name__)
+
+
+def get_allowed_cors_origins() -> List[str]:
+    """Parses CORS allowed origins from CORS_ALLOWED_ORIGINS or uses safe local defaults."""
+    raw = os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    )
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    # Never combine wildcard '*' with allow_credentials=True
+    return [origin for origin in origins if origin != "*"] or ["http://localhost:3000"]
 
 
 @asynccontextmanager
@@ -49,12 +67,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Enable CORS for frontend web clients
+# Enable CORS for configured frontend origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_allowed_cors_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -77,4 +95,3 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run("backend.main:app", host="127.0.0.1", port=8000, reload=True)
-

@@ -94,7 +94,7 @@ class IndexStatusResponse(BaseModel):
 class SearchRequest(BaseModel):
     """Request schema for semantic vector search."""
 
-    query: str = Field(..., min_length=1, description="Search query string")
+    query: str = Field(..., min_length=1, max_length=1000, description="Search query string")
     top_k: int = Field(default=5, ge=1, le=100, description="Maximum number of chunks to retrieve (1-100)")
 
     @field_validator("query")
@@ -158,7 +158,12 @@ class CitationItem(BaseModel):
 class QueryRequest(BaseModel):
     """Request schema for RAG question-answering query."""
 
-    question: str = Field(..., min_length=1, description="Question about the indexed PDF documents")
+    question: str = Field(
+        ...,
+        min_length=1,
+        max_length=2000,
+        description="Question about the indexed PDF documents",
+    )
     top_k: Optional[int] = Field(
         default=5,
         ge=1,
@@ -191,4 +196,41 @@ class QueryResponse(BaseModel):
     model: str = Field(..., description="Name of the language model used for generation")
     total_citations: int = Field(..., description="Total count of verified citations")
     total_retrieved: int = Field(..., description="Total count of retrieved context chunks")
+    request_id: Optional[str] = Field(default=None, description="Correlation ID for request tracing")
+    processing_time_ms: Optional[float] = Field(
+        default=None, description="Total end-to-end RAG query processing time in milliseconds"
+    )
+    timings_ms: Dict[str, float] = Field(
+        default_factory=dict, description="Per-stage RAG pipeline timing breakdown in milliseconds"
+    )
+
+
+class OllamaDiagnostics(BaseModel):
+    """Diagnostics for local Ollama service and model availability."""
+
+    ollama_host: str
+    configured_model: str
+    ollama_reachable: bool
+    model_installed: bool
+    available_models: List[str] = Field(default_factory=list)
+    generation_tested: bool = False
+    generation_ok: Optional[bool] = None
+    generation_latency_ms: Optional[float] = None
+    check_latency_ms: float
+    error: Optional[str] = None
+
+
+class DiagnosticsResponse(BaseModel):
+    """Comprehensive backend and RAG pipeline diagnostics response."""
+
+    backend_status: str
+    application: str
+    version: str
+    total_documents: int
+    total_chunks: int
+    embedding_model: str
+    embedding_dimension: int
+    chunk_size: int
+    chunk_overlap: int
+    ollama: OllamaDiagnostics
 
