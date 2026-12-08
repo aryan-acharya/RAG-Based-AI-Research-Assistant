@@ -7,6 +7,11 @@ from pathlib import Path
 import sys
 from typing import AsyncGenerator, List
 
+# Cap BLAS/OpenMP thread pools before importing numpy/torch/faiss to keep RAM low
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 # Ensure repository root is on sys.path so backend and src packages can be imported
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:

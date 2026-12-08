@@ -2,31 +2,39 @@
 
 import logging
 import time
-from typing import List
+from typing import List, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from backend.schemas import (
     CitationItem,
     DiagnosticsResponse,
+    GenerationQueueDiagnostics,
+    MemoryDiagnostics,
     OllamaDiagnostics,
+    QueryQueueStatusResponse,
     QueryRequest,
     QueryResponse,
 )
 from backend.services.query import (
     InvalidQueryError,
+    QueryCancelledError,
     QueryOllamaConnectionError,
     QueryOllamaModelNotFoundError,
     QueryOllamaTimeoutError,
     QueryService,
     QueryServiceError,
+    get_memory_diagnostics,
     get_query_service,
 )
 from backend.services.vector_store import VectorStoreService, get_vector_store_service
 from src.chunker import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
 from src.embedder import DEFAULT_MODEL_NAME as DEFAULT_EMBEDDER_MODEL
 from src.rag_engine import (
+    DEFAULT_KEEP_ALIVE,
+    DEFAULT_NUM_CTX,
+    DEFAULT_NUM_PREDICT,
     OllamaConnectionError,
     OllamaModelNotFoundError,
     OllamaTimeoutError,
@@ -60,12 +68,29 @@ def get_diagnostics(
         default=False,
         description="When true, runs a short live generation probe against Ollama.",
     ),
+    model: Optional[str] = Query(
+        default=None,
+        description="Optional Ollama model name to check instead of the default model.",
+    ),
     query_service: QueryService = Depends(get_query_service_instance),
     vector_store: VectorStoreService = Depends(get_vector_store_instance),
 ) -> DiagnosticsResponse:
-    """Reports FastAPI, FAISS vector store, and Ollama availability diagnostics."""
+    """Reports FastAPI, FAISS vector store, memory, queue, and Ollama availability diagnostics."""
     store_status = vector_store.get_status()
-    ollama_diag = query_service.get_diagnostics(test_generation=test_generation)
+    if model is not None:
+        ollama_diag = query_service.get_diagnostics(
+            test_generation=test_generation,
+            model_name=model,
+        )
+    else:
+        ollama_diag = query_service.get_diagnostics(test_generation=test_generation)
+
+    queue_status = (
+        query_service.get_queue_status()
+        if hasattr(query_service, "get_queue_status")
+        else {}
+    )
+    gen_options = getattr(query_service, "generation_options", {}) or {}
 
     return DiagnosticsResponse(
         backend_status="healthy",
@@ -78,6 +103,34 @@ def get_diagnostics(
         chunk_size=DEFAULT_CHUNK_SIZE,
         chunk_overlap=DEFAULT_CHUNK_OVERLAP,
         ollama=OllamaDiagnostics(**ollama_diag),
+        default_model=getattr(query_service, "model_name", ollama_diag.get("configured_model")),
+        default_top_k=getattr(query_service, "top_k", None),
+        num_ctx=gen_options.get("num_ctx", DEFAULT_NUM_CTX),
+        num_predict=gen_options.get("num_predict", DEFAULT_NUM_PREDICT),
+        keep_alive=getattr(query_service, "keep_alive", DEFAULT_KEEP_ALIVE),
+        memory=MemoryDiagnostics(**get_memory_diagnostics()),
+        generation_queue=GenerationQueueDiagnostics(**queue_status),
+    )
+
+
+@router.get(
+    "/query/status",
+    response_model=QueryQueueStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Inspect live LLM generation queue and host memory status",
+)
+def get_query_status(
+    query_service: QueryService = Depends(get_query_service_instance),
+) -> QueryQueueStatusResponse:
+    """Reports live single-generation queue occupancy and memory snapshot."""
+    queue_status = (
+        query_service.get_queue_status()
+        if hasattr(query_service, "get_queue_status")
+        else {}
+    )
+    return QueryQueueStatusResponse(
+        **queue_status,
+        memory=MemoryDiagnostics(**get_memory_diagnostics()),
     )
 
 
@@ -87,14 +140,19 @@ def get_diagnostics(
     status_code=status.HTTP_200_OK,
     summary="Query indexed research documents using grounded RAG",
 )
-def query_documents(
+async def query_documents(
+    raw_request: Request,
     request: QueryRequest,
     query_service: QueryService = Depends(get_query_service_instance),
 ) -> QueryResponse:
     """Answers a research question grounded strictly in indexed document passages.
 
+    Uses an async FIFO single-slot generation queue so retrieval runs concurrently
+    while Ollama inference executes one request at a time.
+
     Raises:
         HTTPException(400): If the question is empty or invalid.
+        HTTPException(499): If the client disconnects or cancels while queued/generating.
         HTTPException(503): If Ollama is unreachable or the requested model is not found.
         HTTPException(504): If Ollama generation exceeds the configured timeout.
         HTTPException(500): If internal retrieval, embedding, or generation errors occur.
@@ -109,19 +167,37 @@ def query_documents(
             detail="Question cannot be empty or whitespace-only.",
         )
 
+    target_model = request.model or getattr(query_service, "model_name", "configured model")
     logger.info(
-        "[%s] POST /api/query received (question_len=%d, top_k=%s)",
+        "[%s] POST /api/query received (question_len=%d, top_k=%s, model=%s)",
         request_id,
         len(clean_question),
         request.top_k,
+        target_model,
     )
 
     try:
-        response: RAGResponse = query_service.query(
-            question=clean_question,
-            top_k=request.top_k,
-            request_id=request_id,
-        )
+        if hasattr(query_service, "query_async"):
+            response: RAGResponse = await query_service.query_async(
+                question=clean_question,
+                top_k=request.top_k,
+                model=request.model,
+                request_id=request_id,
+                is_disconnected=raw_request.is_disconnected,
+            )
+        else:
+            response = query_service.query(
+                question=clean_question,
+                top_k=request.top_k,
+                model=request.model,
+                request_id=request_id,
+            )
+    except QueryCancelledError as exc:
+        logger.info("[%s] Client cancelled RAG query: %s", request_id, exc)
+        raise HTTPException(
+            status_code=499,
+            detail=str(exc),
+        ) from exc
     except InvalidQueryError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -143,7 +219,7 @@ def query_documents(
         logger.error("[%s] Ollama model not found during RAG query: %s", request_id, exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Language model '{query_service.model_name}' is not installed in Ollama. Please run 'ollama pull {query_service.model_name}'.",
+            detail=f"Language model '{target_model}' is not installed in Ollama. Please run 'ollama pull {target_model}'.",
         ) from exc
     except (QueryServiceError, RAGEngineError) as exc:
         logger.error("[%s] RAG engine generation failure: %s", request_id, exc, exc_info=True)

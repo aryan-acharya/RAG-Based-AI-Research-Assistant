@@ -165,10 +165,15 @@ class QueryRequest(BaseModel):
         description="Question about the indexed PDF documents",
     )
     top_k: Optional[int] = Field(
-        default=5,
+        default=3,
         ge=1,
         le=100,
         description="Maximum number of context chunks to retrieve (1-100)",
+    )
+    model: Optional[str] = Field(
+        default=None,
+        max_length=120,
+        description="Optional Ollama model override (e.g., qwen3:1.7b, qwen3:4b, llama3.2:1b)",
     )
 
     @field_validator("question")
@@ -178,6 +183,15 @@ class QueryRequest(BaseModel):
         if not v or not v.strip():
             raise ValueError("Question cannot be empty or whitespace-only.")
         return v.strip()
+
+    @field_validator("model")
+    @classmethod
+    def validate_model(cls, v: Optional[str]) -> Optional[str]:
+        """Normalize blank model overrides to None."""
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned if cleaned else None
 
 
 class QueryResponse(BaseModel):
@@ -203,6 +217,32 @@ class QueryResponse(BaseModel):
     timings_ms: Dict[str, float] = Field(
         default_factory=dict, description="Per-stage RAG pipeline timing breakdown in milliseconds"
     )
+
+
+class MemoryDiagnostics(BaseModel):
+    """Host and process RAM diagnostics for low-memory local deployments."""
+
+    total_ram_mb: Optional[float] = None
+    available_ram_mb: Optional[float] = None
+    used_ram_percent: Optional[float] = None
+    process_rss_mb: Optional[float] = None
+
+
+class GenerationQueueDiagnostics(BaseModel):
+    """Live concurrency status of the single-slot LLM generation queue."""
+
+    max_concurrent_generations: int = 1
+    active_generations: int = 0
+    queued_requests: int = 0
+    active_request_id: Optional[str] = None
+    waiting_request_ids: List[str] = Field(default_factory=list)
+    active_elapsed_ms: Optional[float] = None
+
+
+class QueryQueueStatusResponse(GenerationQueueDiagnostics):
+    """Live query queue and memory status response."""
+
+    memory: MemoryDiagnostics = Field(default_factory=MemoryDiagnostics)
 
 
 class OllamaDiagnostics(BaseModel):
@@ -233,4 +273,11 @@ class DiagnosticsResponse(BaseModel):
     chunk_size: int
     chunk_overlap: int
     ollama: OllamaDiagnostics
+    default_model: Optional[str] = None
+    default_top_k: Optional[int] = None
+    num_ctx: Optional[int] = None
+    num_predict: Optional[int] = None
+    keep_alive: Optional[str] = None
+    memory: Optional[MemoryDiagnostics] = None
+    generation_queue: Optional[GenerationQueueDiagnostics] = None
 

@@ -2,6 +2,8 @@
 
 import asyncio
 from pathlib import Path
+import threading
+import time
 from typing import Any, Dict, Generator, List
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +15,7 @@ import pytest
 from backend.main import app, get_allowed_cors_origins
 from backend.routers.query import get_query_service_instance, get_vector_store_instance
 from backend.services.query import (
+    QueryCancelledError,
     QueryOllamaTimeoutError,
     QueryService,
     reset_query_service,
@@ -21,11 +24,13 @@ from backend.services.vector_store import VectorStoreService, reset_vector_store
 from src.chunker import TextChunk
 from src.embedder import Embedder
 from src.rag_engine import (
+    DEFAULT_FAST_MODEL_NAME,
     OllamaTimeoutError,
     RAGEngine,
     RAGEngineError,
     RetrievedSource,
     resolve_citations,
+    should_disable_thinking,
 )
 
 
@@ -259,6 +264,283 @@ def test_query_question_max_length_rejected() -> None:
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
             resp = await client.post("/api/query", json={"question": "x" * 2001, "top_k": 3})
             assert resp.status_code == 422
+
+    asyncio.run(_test())
+
+
+def _build_populated_service_store(tmp_path: Path) -> VectorStoreService:
+    svc = VectorStoreService(dimension=384, index_dir=tmp_path / "idx")
+    chunk = TextChunk(
+        text="Retrieval recall reaches 0.87 with 15% overlap.",
+        source="doc.pdf",
+        page_number=1,
+        chunk_id="doc.pdf_p1_c0",
+    )
+    vec = np.zeros((1, 384), dtype=np.float32)
+    vec[0, 0] = 1.0
+    svc.add_document("doc.pdf", [chunk], vec)
+    return svc
+
+
+def test_concurrent_queries_serialized_fifo(tmp_path: Path) -> None:
+    """Concurrent POST /api/query requests serialize Ollama calls FIFO (max_active == 1)."""
+    svc = _build_populated_service_store(tmp_path)
+    state_lock = threading.Lock()
+    active_count = 0
+    max_active = 0
+    call_order: List[str] = []
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    class _SlowSerialClient:
+        def chat(self, model: str, messages: List[Dict[str, str]], options: Any = None) -> Any:
+            nonlocal active_count, max_active
+            user_prompt = messages[-1]["content"]
+            with state_lock:
+                active_count += 1
+                max_active = max(max_active, active_count)
+                call_order.append(user_prompt)
+                is_first = len(call_order) == 1
+            if is_first:
+                first_entered.set()
+                release_first.wait(timeout=3.0)
+            else:
+                time.sleep(0.05)
+            with state_lock:
+                active_count -= 1
+            return MagicMock(
+                message=MagicMock(content="Recall is 0.87 [Source 1].", thinking=""),
+                total_duration=120_000_000,
+                load_duration=0,
+                prompt_eval_duration=20_000_000,
+                eval_duration=80_000_000,
+                prompt_eval_count=80,
+                eval_count=12,
+            )
+
+    query_service = QueryService(
+        vector_store_service=svc,
+        embedder=_DummyEmbedder(384),
+        client=_SlowSerialClient(),
+    )
+    app.dependency_overrides[get_query_service_instance] = lambda: query_service
+
+    async def _test() -> None:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            t1 = asyncio.create_task(client.post("/api/query", json={"question": "Q1 recall?", "top_k": 1}))
+            while not first_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            t2 = asyncio.create_task(client.post("/api/query", json={"question": "Q2 recall?", "top_k": 1}))
+            status_data: Dict[str, Any] = {}
+            for _ in range(100):
+                status_resp = await client.get("/api/query/status")
+                assert status_resp.status_code == status.HTTP_200_OK
+                status_data = status_resp.json()
+                if status_data["queued_requests"] >= 1:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert status_data["max_concurrent_generations"] == 1
+            assert status_data["active_generations"] == 1
+            assert status_data["queued_requests"] >= 1
+
+            await asyncio.sleep(0.05)
+            release_first.set()
+
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert r1.status_code == status.HTTP_200_OK
+            assert r2.status_code == status.HTTP_200_OK
+            assert max_active == 1
+            assert len(call_order) == 2
+            assert "Q1 recall?" in call_order[0]
+            assert "Q2 recall?" in call_order[1]
+            assert r2.json()["timings_ms"]["queue_wait_ms"] > 10.0
+
+            final_status = query_service.get_queue_status()
+            assert final_status["active_generations"] == 0
+            assert final_status["queued_requests"] == 0
+
+    asyncio.run(_test())
+
+
+def test_queued_query_cancelled_on_disconnect_leaves_queue_healthy(tmp_path: Path) -> None:
+    """Cancelling a queued request due to client disconnect does not wedge the queue."""
+    svc = _build_populated_service_store(tmp_path)
+    gate = threading.Event()
+    started = threading.Event()
+
+    class _GateClient:
+        def chat(self, model: str, messages: List[Dict[str, str]], options: Any = None) -> Any:
+            started.set()
+            gate.wait(timeout=2.0)
+            return MagicMock(
+                message=MagicMock(content="Verified [Source 1].", thinking=""),
+                total_duration=50_000_000,
+            )
+
+    query_service = QueryService(
+        vector_store_service=svc,
+        embedder=_DummyEmbedder(384),
+        client=_GateClient(),
+    )
+
+    async def _test() -> None:
+        async def _never_disconnected() -> bool:
+            return False
+
+        async def _already_disconnected() -> bool:
+            return True
+
+        task1 = asyncio.create_task(
+            query_service.query_async(
+                question="First query",
+                top_k=1,
+                request_id="req-1",
+                is_disconnected=_never_disconnected,
+            )
+        )
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+
+        with pytest.raises(QueryCancelledError):
+            await query_service.query_async(
+                question="Cancelled queued query",
+                top_k=1,
+                request_id="req-cancelled",
+                is_disconnected=_already_disconnected,
+            )
+
+        gate.set()
+        res1 = await task1
+        assert res1.answer == "Verified [Source 1]."
+
+        queue_status = query_service.get_queue_status()
+        assert queue_status["active_generations"] == 0
+        assert queue_status["queued_requests"] == 0
+
+        res3 = await query_service.query_async(question="Subsequent query", top_k=1)
+        assert res3.answer == "Verified [Source 1]."
+
+    asyncio.run(_test())
+
+
+def test_failed_or_timed_out_query_releases_generation_slot(tmp_path: Path) -> None:
+    """A timed-out or failing query releases the semaphore so future queries succeed."""
+    svc = _build_populated_service_store(tmp_path)
+    mock_client = MagicMock()
+    mock_client.chat.side_effect = [
+        TimeoutError("timed out after 90s"),
+        MagicMock(message=MagicMock(content="Recovered answer [Source 1].", thinking="")),
+    ]
+    query_service = QueryService(
+        vector_store_service=svc,
+        embedder=_DummyEmbedder(384),
+        client=mock_client,
+    )
+    app.dependency_overrides[get_query_service_instance] = lambda: query_service
+
+    async def _test() -> None:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_fail = await client.post("/api/query", json={"question": "Timeout test", "top_k": 1})
+            assert r_fail.status_code == status.HTTP_504_GATEWAY_TIMEOUT
+
+            status_after_fail = query_service.get_queue_status()
+            assert status_after_fail["active_generations"] == 0
+            assert status_after_fail["queued_requests"] == 0
+
+            r_ok = await client.post("/api/query", json={"question": "Recovery test", "top_k": 1})
+            assert r_ok.status_code == status.HTTP_200_OK
+            assert r_ok.json()["answer"] == "Recovered answer [Source 1]."
+
+    asyncio.run(_test())
+
+
+def test_model_override_and_think_disable_logic(tmp_path: Path) -> None:
+    """Verifies model override on POST /api/query and automatic think=False for qwen3:1.7b."""
+    assert should_disable_thinking("qwen3:1.7b") is False
+    assert should_disable_thinking("qwen3:0.6b") is False
+    assert should_disable_thinking("qwen3:4b") is None
+    assert should_disable_thinking("llama3.2:1b") is None
+    assert should_disable_thinking("qwen3:1.7b", explicit_think=True) is True
+
+    svc = _build_populated_service_store(tmp_path)
+    mock_ollama_client = MagicMock()
+    mock_ollama_client.chat.return_value = MagicMock(
+        message=MagicMock(content="Answer from selected model [Source 1].", thinking=""),
+        total_duration=40_000_000,
+    )
+
+    with patch("ollama.Client", return_value=mock_ollama_client):
+        query_service = QueryService(
+            vector_store_service=svc,
+            embedder=_DummyEmbedder(384),
+        )
+        app.dependency_overrides[get_query_service_instance] = lambda: query_service
+
+        async def _test() -> None:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+                resp_default = await client.post("/api/query", json={"question": "Default model test"})
+                assert resp_default.status_code == status.HTTP_200_OK
+                assert resp_default.json()["model"] == DEFAULT_FAST_MODEL_NAME
+                _, default_kwargs = mock_ollama_client.chat.call_args
+                assert default_kwargs.get("think") is False
+
+                resp_override = await client.post(
+                    "/api/query",
+                    json={"question": "Fallback model test", "model": "qwen3:4b"},
+                )
+                assert resp_override.status_code == status.HTTP_200_OK
+                assert resp_override.json()["model"] == "qwen3:4b"
+                _, override_kwargs = mock_ollama_client.chat.call_args
+                assert "think" not in override_kwargs
+
+        asyncio.run(_test())
+
+
+def test_query_status_and_diagnostics_memory_fields(tmp_path: Path) -> None:
+    """GET /api/query/status and GET /api/diagnostics expose queue and memory telemetry."""
+    svc = _build_populated_service_store(tmp_path)
+    query_service = QueryService(vector_store_service=svc, embedder=_DummyEmbedder(384))
+    app.dependency_overrides[get_vector_store_instance] = lambda: svc
+    app.dependency_overrides[get_query_service_instance] = lambda: query_service
+
+    mock_diag: Dict[str, Any] = {
+        "ollama_host": "http://localhost:11434",
+        "configured_model": DEFAULT_FAST_MODEL_NAME,
+        "ollama_reachable": True,
+        "model_installed": True,
+        "available_models": [DEFAULT_FAST_MODEL_NAME, "qwen3:4b"],
+        "generation_tested": False,
+        "generation_ok": None,
+        "generation_latency_ms": None,
+        "check_latency_ms": 8.0,
+        "error": None,
+    }
+
+    async def _test() -> None:
+        with patch.object(query_service, "get_diagnostics", return_value=mock_diag):
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+                diag_resp = await client.get("/api/diagnostics")
+                assert diag_resp.status_code == status.HTTP_200_OK
+                diag = diag_resp.json()
+                assert diag["default_model"] == DEFAULT_FAST_MODEL_NAME
+                assert diag["default_top_k"] == 3
+                assert diag["num_ctx"] == 2048
+                assert diag["num_predict"] == 384
+                assert diag["memory"]["total_ram_mb"] is not None
+                assert diag["generation_queue"]["max_concurrent_generations"] == 1
+
+                status_resp = await client.get("/api/query/status")
+                assert status_resp.status_code == status.HTTP_200_OK
+                st = status_resp.json()
+                assert st["max_concurrent_generations"] == 1
+                assert st["active_generations"] == 0
+                assert st["memory"]["process_rss_mb"] is not None
 
     asyncio.run(_test())
 

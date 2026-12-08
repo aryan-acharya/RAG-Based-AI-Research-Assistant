@@ -18,30 +18,24 @@ from src.vector_store import FAISSVectorStore, SearchResult
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL_NAME: str = os.getenv("OLLAMA_MODEL", "qwen3:4b")
+DEFAULT_MODEL_NAME: str = "qwen3:4b"
+DEFAULT_FAST_MODEL_NAME: str = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
 DEFAULT_OLLAMA_HOST: str = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-DEFAULT_TOP_K: int = 5
+DEFAULT_TOP_K: int = 3
 DEFAULT_TEMPERATURE: float = 0.0
-DEFAULT_OLLAMA_TIMEOUT: float = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180.0"))
-DEFAULT_NUM_PREDICT: int = int(os.getenv("OLLAMA_NUM_PREDICT", "2048"))
-DEFAULT_NUM_CTX: int = int(os.getenv("OLLAMA_NUM_CTX", "3072"))
-DEFAULT_KEEP_ALIVE: str = os.getenv("OLLAMA_KEEP_ALIVE", "10m")
+DEFAULT_OLLAMA_TIMEOUT: float = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "90.0"))
+DEFAULT_NUM_PREDICT: int = int(os.getenv("OLLAMA_NUM_PREDICT", "384"))
+DEFAULT_NUM_CTX: int = int(os.getenv("OLLAMA_NUM_CTX", "2048"))
+DEFAULT_KEEP_ALIVE: str = os.getenv("OLLAMA_KEEP_ALIVE", "5m")
 
 DEFAULT_SYSTEM_PROMPT: str = (
-    "You are a trustworthy, precision-focused AI research assistant. "
-    "Your objective is to answer the user's question accurately using ONLY the provided context passages.\n\n"
+    "You are a precision AI research assistant. Answer ONLY from the provided context passages.\n\n"
     "STRICT GROUNDING RULES:\n"
-    "1. Truthfulness & Evidence: Base your answer exclusively on the facts directly stated in the provided passages. "
-    "Do not extrapolate, assume, or incorporate external knowledge.\n"
-    "2. Insufficient Information: If the provided passages do not contain sufficient evidence to answer the question, "
-    "explicitly state: 'The provided document passages do not contain sufficient information to answer this question.' "
-    "Do not guess or try to fabricate an answer.\n"
-    "3. Distinguish Evidence from Uncertainty: If passages provide partial evidence or conflicting details, clearly note "
-    "what is substantiated and what remains unknown or uncertain.\n"
-    "4. Citations & Attribution: When referencing information, cite the corresponding source using its bracketed label "
-    "(e.g., [Source 1], [Source 2]). Do NOT invent or mention document filenames, page numbers, or external sources "
-    "not listed in the context.\n"
-    "5. Conciseness: Provide a clear, direct, well-structured answer without unnecessary repetition."
+    "1. Use only facts explicitly stated in the passages; do not extrapolate or use external knowledge.\n"
+    "2. If evidence is insufficient, state: "
+    "'The provided document passages do not contain sufficient information to answer this question.'\n"
+    "3. Cite supporting passages using [Source 1], [Source 2], etc. Never invent filenames or page numbers.\n"
+    "4. Keep answers concise and direct."
 )
 
 
@@ -218,9 +212,25 @@ def format_context_passages(sources: Sequence[RetrievedSource]) -> str:
     return "\n\n".join(formatted_blocks)
 
 
+def should_disable_thinking(model_name: str, explicit_think: Optional[bool] = None) -> Optional[bool]:
+    """Determines the safe 'think' parameter for Ollama chat calls.
+
+    Modern Qwen3 tags (such as qwen3:1.7b) support think=False to skip internal
+    chain-of-thought for low-latency RAG. Older qwen3:4b pulls without template
+    guards leak thinking into content if think=False is forced, so they leave
+    think unset unless explicitly overridden.
+    """
+    if explicit_think is not None:
+        return explicit_think
+    lower = model_name.strip().lower()
+    if lower.startswith("qwen3:1.7b") or lower.startswith("qwen3:0.6b"):
+        return False
+    return None
+
+
 def check_ollama_diagnostics(
     ollama_host: str = DEFAULT_OLLAMA_HOST,
-    model_name: str = DEFAULT_MODEL_NAME,
+    model_name: str = DEFAULT_FAST_MODEL_NAME,
     run_generation_test: bool = False,
     timeout: float = 5.0,
     generation_timeout: float = 45.0,
@@ -281,12 +291,16 @@ def check_ollama_diagnostics(
             t_gen = time.perf_counter()
             try:
                 gen_client = ollama.Client(host=ollama_host, timeout=generation_timeout)
-                resp = gen_client.chat(
-                    model=model_name,
-                    messages=[{"role": "user", "content": "Reply with OK."}],
-                    options={"temperature": 0.0, "num_predict": 128, "num_ctx": 1024},
-                    keep_alive=DEFAULT_KEEP_ALIVE,
-                )
+                diag_kwargs: Dict[str, Any] = {
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "Reply with OK."}],
+                    "options": {"temperature": 0.0, "num_predict": 64, "num_ctx": DEFAULT_NUM_CTX},
+                    "keep_alive": DEFAULT_KEEP_ALIVE,
+                }
+                diag_think = should_disable_thinking(model_name)
+                if diag_think is not None:
+                    diag_kwargs["think"] = diag_think
+                resp = gen_client.chat(**diag_kwargs)
                 msg = getattr(resp, "message", None)
                 content = str(getattr(msg, "content", "") or "").strip() if msg is not None else ""
                 thinking = str(getattr(msg, "thinking", "") or "").strip() if msg is not None else ""
@@ -324,6 +338,7 @@ class RAGEngine:
         generation_options: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
         keep_alive: Optional[str] = None,
+        think: Optional[bool] = None,
     ) -> None:
         """Initializes the RAGEngine."""
         if not isinstance(vector_store, FAISSVectorStore):
@@ -343,7 +358,14 @@ class RAGEngine:
         if not isinstance(temperature, (int, float)) or temperature < 0.0:
             raise ValueError(f"temperature must be a non-negative number, got {temperature}.")
 
-        effective_timeout = DEFAULT_OLLAMA_TIMEOUT if timeout is None else float(timeout)
+        if timeout is None:
+            effective_timeout = (
+                max(DEFAULT_OLLAMA_TIMEOUT, 180.0)
+                if model_name.strip().lower().startswith("qwen3:4b")
+                else DEFAULT_OLLAMA_TIMEOUT
+            )
+        else:
+            effective_timeout = float(timeout)
         if effective_timeout <= 0:
             raise ValueError(f"timeout must be positive, got {effective_timeout}.")
 
@@ -359,6 +381,7 @@ class RAGEngine:
         self.generation_options: Dict[str, Any] = generation_options or {}
         self.timeout: float = effective_timeout
         self.keep_alive: str = keep_alive or DEFAULT_KEEP_ALIVE
+        self.think: Optional[bool] = think
 
     def _get_client(self) -> Any:
         """Returns the active Ollama client, caching the real client for connection reuse."""
@@ -448,9 +471,13 @@ class RAGEngine:
 
     def _build_generation_options(self) -> Dict[str, Any]:
         """Builds Ollama generation options with safe defaults for latency and bounds."""
+        default_num_predict = DEFAULT_NUM_PREDICT
+        if self.model_name.strip().lower().startswith("qwen3:4b") and "num_predict" not in self.generation_options:
+            default_num_predict = max(DEFAULT_NUM_PREDICT, 1536)
+
         defaults: Dict[str, Any] = {
             "temperature": self.temperature,
-            "num_predict": DEFAULT_NUM_PREDICT,
+            "num_predict": default_num_predict,
             "num_ctx": DEFAULT_NUM_CTX,
         }
         return {**defaults, **self.generation_options}
@@ -504,6 +531,9 @@ class RAGEngine:
             }
             if self._custom_client is None:
                 chat_kwargs["keep_alive"] = self.keep_alive
+                effective_think = should_disable_thinking(self.model_name, self.think)
+                if effective_think is not None:
+                    chat_kwargs["think"] = effective_think
             response = client.chat(**chat_kwargs)
         except TimeoutError as exc:
             logger.error(

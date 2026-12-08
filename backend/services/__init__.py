@@ -2,11 +2,13 @@
 
 from backend.services.query import (
     InvalidQueryError,
+    QueryCancelledError,
     QueryOllamaConnectionError,
     QueryOllamaModelNotFoundError,
     QueryOllamaTimeoutError,
     QueryService,
     QueryServiceError,
+    get_memory_diagnostics,
     get_query_service,
     reset_query_service,
 )
@@ -33,9 +35,11 @@ __all__ = [
     "QueryService",
     "QueryServiceError",
     "InvalidQueryError",
+    "QueryCancelledError",
     "QueryOllamaConnectionError",
     "QueryOllamaModelNotFoundError",
     "QueryOllamaTimeoutError",
+    "get_memory_diagnostics",
     "get_query_service",
     "reset_query_service",
 ]
