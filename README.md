@@ -1,6 +1,6 @@
 # RAG-Based AI Research Assistant
 
-A local-first, Retrieval-Augmented Generation (RAG) web application for uploading academic PDF research papers, indexing semantic passages in FAISS, and asking natural-language research questions answered by a local Ollama LLM (`qwen3:4b`) with verified, anti-fabrication document and page citations.
+A local-first, Retrieval-Augmented Generation (RAG) web application for uploading academic PDF research papers, indexing semantic passages in FAISS, and asking natural-language research questions answered by a local Ollama LLM (`qwen3:1.7b` default for 8 GB RAM laptops, with `qwen3:4b` selectable as fallback) with verified, anti-fabrication document and page citations.
 
 ---
 
@@ -19,8 +19,8 @@ Researchers and students frequently need to extract exact facts and cross-refere
 - **PDF Upload & Validation:** Drag-and-drop PDF upload (`<= 25 MB`) with extension checks, `%PDF-` magic-header verification, PyMuPDF structural validation, empty/scanned PDF detection, atomic file publication, and duplicate prevention (`409 Conflict`).
 - **Sliding-Window Chunking with Provenance:** Extracts text page-by-page using PyMuPDF and splits pages into 500-character overlapping chunks (100-character overlap) while preserving filename, 1-based page numbers, and chunk indices.
 - **Semantic Vector Search & Persistent FAISS Index:** Generates 384-dimensional L2-normalized embeddings using `sentence-transformers/all-MiniLM-L6-v2` and stores them in FAISS `IndexFlatIP` (cosine similarity) with atomic versioned disk snapshots (`data/faiss_index/`) and automatic startup restoration.
-- **Grounded AI Research Chat:** Interactive chat workspace supporting configurable Top-K retrieval (`3`, `5`, `10`), live elapsed timer, request cancellation (`AbortController`), recoverable error/timeout retry, formatted answers, expandable verified citation cards, and full retrieved-context inspection.
-- **Live System Diagnostics:** `/api/diagnostics` endpoint and Settings UI reporting FastAPI health, FAISS document/chunk counts, Ollama reachability, `qwen3:4b` model installation status, and an on-demand live generation probe.
+- **Grounded AI Research Chat:** Interactive chat workspace supporting per-request model selection (`qwen3:1.7b`, `qwen3:4b`, `llama3.2:1b`), configurable Top-K retrieval (`2`, `3`, `5`), single-slot FIFO generation queueing with live queue/generation phase status, request cancellation (`AbortController`), duplicate-submission lock, recoverable error/timeout retry, formatted answers, expandable verified citation cards, and full retrieved-context inspection.
+- **Live System & Memory Diagnostics:** `/api/diagnostics`, `/api/query/status`, and Settings UI reporting FastAPI health, FAISS document/chunk counts, Ollama reachability, installed models, host RAM / backend RSS telemetry, generation queue occupancy (`Max Concurrent: 1`), and an on-demand live generation probe.
 - **Per-Stage Performance Telemetry:** Correlation-ID-tagged logging (`request_id`) and millisecond timing breakdowns (`validation_ms`, `embedding_ms`, `retrieval_ms`, `context_ms`, `ollama_roundtrip_ms`, `citation_ms`, `serialization_ms`) returned on `POST /api/query`.
 
 ---
@@ -55,7 +55,7 @@ Researchers and students frequently need to extract exact facts and cross-refere
 - **PDF Extraction:** PyMuPDF (`pymupdf`)
 - **Embeddings:** Sentence Transformers (`sentence-transformers/all-MiniLM-L6-v2`, 384-d)
 - **Vector Store:** FAISS (`faiss-cpu`, `IndexFlatIP`)
-- **Local LLM:** Ollama (`qwen3:4b`)
+- **Local LLM:** Ollama (`qwen3:1.7b` default, `qwen3:4b` optional fallback)
 - **Testing:** `pytest` + `httpx` (`ASGITransport`)
 
 ### Frontend
@@ -116,7 +116,7 @@ RAG-Based-AI-Research-Assistant/
 
 - **Python:** 3.12 or higher
 - **Node.js:** 18+ (verified with Node v24.11.1) and `npm`
-- **Ollama:** Installed locally ([https://ollama.com/download](https://ollama.com/download)) with `qwen3:4b` pulled
+- **Ollama:** Installed locally ([https://ollama.com/download](https://ollama.com/download)) with `qwen3:1.7b` pulled (and optionally `qwen3:4b` as a higher-parameter fallback)
 
 ---
 
@@ -159,15 +159,17 @@ npm install
    ```bash
    ollama --version
    ```
-2. Pull the default local LLM (`qwen3:4b`):
+2. Pull the fast default local LLM (`qwen3:1.7b`, 1.4 GB — fits 100% in GPU VRAM on 8 GB RAM laptops) and optionally the `qwen3:4b` fallback:
    ```bash
-   ollama pull qwen3:4b
+   ollama pull qwen3:1.7b
+   # Optional fallback model:
+   # ollama pull qwen3:4b
    ```
 3. Ensure the Ollama service is running (on Windows, Ollama normally runs in the system tray; otherwise start manually):
    ```bash
    ollama serve
    ```
-4. Confirm `qwen3:4b` is listed:
+4. Confirm the model is listed:
    ```bash
    ollama list
    ```
@@ -182,12 +184,13 @@ Optional environment variables (defaults work out of the box for local developme
 | Variable | Default | Description |
 |---|---|---|
 | `OLLAMA_HOST` | `http://localhost:11434` | Local Ollama API base URL |
-| `OLLAMA_MODEL` | `qwen3:4b` | Ollama model tag used for generation |
-| `OLLAMA_TIMEOUT_SECONDS` | `180.0` | Timeout for Ollama chat requests |
-| `OLLAMA_NUM_PREDICT` | `2048` | Max generated tokens (thinking + answer) |
-| `OLLAMA_NUM_CTX` | `3072` | Context window size passed to Ollama |
+| `OLLAMA_MODEL` | `qwen3:1.7b` | Default Ollama model tag used for generation (`qwen3:4b` supported as fallback) |
+| `OLLAMA_TIMEOUT_SECONDS` | `90.0` | Timeout for Ollama chat requests (`180s` auto-minimum when using `qwen3:4b` unless overridden) |
+| `OLLAMA_NUM_PREDICT` | `384` | Max generated tokens per response (`1536` auto-minimum when using `qwen3:4b`) |
+| `OLLAMA_NUM_CTX` | `2048` | Context window size passed to Ollama |
 | `OLLAMA_TEMPERATURE` | `0.2` | Sampling temperature for `QueryService` (avoids greedy Qwen3 loops while staying factual) |
-| `OLLAMA_KEEP_ALIVE` | `10m` | Keeps model loaded in memory between queries |
+| `OLLAMA_KEEP_ALIVE` | `5m` | Keeps model loaded in memory briefly between warm queries without pinning RAM long-term |
+| `OLLAMA_THINK` | `auto` (`false` for `qwen3:1.7b`) | Optional boolean override (`true`/`false`) for Ollama `think` mode |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowed CORS origins |
 | `LOG_LEVEL` | `INFO` | Logging verbosity (`INFO`, `DEBUG`, `WARNING`) |
 
@@ -218,16 +221,18 @@ Interactive OpenAPI docs: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/doc
 
 From `frontend/`:
 
-```bash
-npm run dev
-```
-Open [http://localhost:3000](http://localhost:3000) in your browser (automatically redirects to `/dashboard`).
-
-For production mode:
+**Recommended for 8 GB RAM laptops (low-memory production server):**
 ```bash
 npm run build
 npm run start
 ```
+Running the production server avoids Next.js dev-mode watchers and compilation memory spikes when sharing system RAM with Ollama.
+
+For active UI development:
+```bash
+npm run dev
+```
+Open [http://localhost:3000](http://localhost:3000) in your browser (automatically redirects to `/dashboard`).
 
 ---
 
@@ -236,7 +241,8 @@ npm run start
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `GET` | `/health` | Fast backend liveness check |
-| `GET` | `/api/diagnostics` | Backend, FAISS vector store, and Ollama readiness (`?test_generation=true` for live LLM probe) |
+| `GET` | `/api/diagnostics` | Backend, FAISS vector store, host RAM / process RSS, queue, and Ollama readiness (`?test_generation=true`) |
+| `GET` | `/api/query/status` | Live single-slot generation queue status (`active_generations`, `queued_requests`) and host memory snapshot |
 | `POST` | `/api/documents/upload` | Upload and validate a PDF (`multipart/form-data`, max 25 MB) |
 | `GET` | `/api/documents` | List uploaded PDFs with size, page count, and upload timestamp |
 | `DELETE` | `/api/documents/{filename}` | Delete PDF from disk and evict its vectors from FAISS |
@@ -263,9 +269,9 @@ npm run start
 
 1. Ensure at least one PDF shows **Indexed in FAISS** on `/documents` or `/dashboard`.
 2. Open **AI Research Chat** (`/chat`).
-3. Choose the retrieval depth (`Top 3`, `Top 5`, or `Top 10` chunks) in the header.
+3. Choose the model (`qwen3:1.7b` fast default, `qwen3:4b` fallback, or other installed models) and retrieval depth (`Top 2`, `Top 3` default, or `Top 5` chunks) in the header.
 4. Type a question and press **Enter** (or click **Send**).
-5. While waiting, a live elapsed-time counter and **Cancel** button are shown. If a request times out or fails, click **Retry Question** without retyping.
+5. While waiting, `/chat` shows live queue vs generation status, an elapsed-time counter, and a **Cancel** button. Concurrent submissions are serialized cleanly in FIFO order without overloading RAM. If a request times out or fails, click **Retry Question** without retyping.
 
 ---
 
@@ -302,7 +308,7 @@ npm run build
 
 ## 19. Live Ollama Integration Testing
 
-With Ollama running locally and `qwen3:4b` installed:
+With Ollama running locally and `qwen3:1.7b` (and `qwen3:4b` if running all fallback live tests) installed:
 
 On Windows (PowerShell):
 ```powershell
@@ -322,22 +328,32 @@ RUN_LIVE_OLLAMA_TESTS=1 pytest -k "test_live_ollama" -v
 |---|---|---|
 | `Backend Offline` / `Failed to connect to backend server` | FastAPI server is not running on port 8000 | Start backend with `uvicorn backend.main:app --host 127.0.0.1 --port 8000` |
 | `Could not connect to the Ollama language model service` (`503`) | Ollama daemon is not running | Start Ollama (`ollama serve`) and check `/settings` |
-| `Language model 'qwen3:4b' is not installed` (`503`) | Model has not been pulled | Run `ollama pull qwen3:4b` |
+| `Language model '<model>' is not installed` (`503`) | Selected model has not been pulled | Run `ollama pull qwen3:1.7b` (or `ollama pull <model>`) |
 | `Document contains no extractable text` (`400`) | PDF is scanned / image-only without OCR text layer | Use a text-based PDF or run OCR before uploading |
 | `Ollama generation timed out` (`504`) | Large Top-K context or CPU-bound inference exceeded `OLLAMA_TIMEOUT_SECONDS` | Lower Top-K to `3`, click **Retry**, or raise `OLLAMA_TIMEOUT_SECONDS` |
 | `ModuleNotFoundError: No module named 'fastapi'` or `'backend'` | Wrong Python interpreter or running outside repo root | Activate the environment with `requirements.txt` installed and run from repo root |
 
 ---
 
-## 21. Performance Diagnostics
+## 21. Performance Diagnostics & 8 GB RAM Benchmarks
 
-- Each `POST /api/query` call logs stage timings under a correlation ID (e.g. `[13c32cd1ddcf]`) without logging full private document contents.
-- Measured local characteristics (`qwen3:4b` on Windows CPU/GPU split):
-  - Query embedding (`all-MiniLM-L6-v2` cached): ~`15–200 ms`
-  - FAISS `IndexFlatIP` retrieval: `< 5 ms`
-  - Grounded context construction + citation verification + JSON serialization: `< 5 ms`
-  - Ollama `qwen3:4b` inference: typically `20–155 s` depending on reasoning token length and whether the model is warm in memory (`keep_alive=10m`).
-- **Optimization note:** Using `temperature=0.2` (`top_p=0.95`, `top_k=20`) in `QueryService` prevents Qwen3's greedy-decoding (`temperature=0.0`) reasoning loops, cutting queries from >190s timeouts down to ~60–150s while preserving strict factual grounding. `num_ctx=3072` reduces KV-cache VRAM usage so more layers remain GPU-resident.
+- Each `POST /api/query` call logs stage timings under a correlation ID (e.g. `[cd0885001431]`) and returns `timings_ms` (`embedding_ms`, `retrieval_ms`, `queue_wait_ms`, `ollama_load_ms`, `ollama_prompt_eval_ms`, `ollama_eval_ms`, `ollama_roundtrip_ms`, `citation_ms`, `serialization_ms`) without logging private document contents.
+- Measured local characteristics on an **8 GB RAM Windows laptop (~5.86 GB usable RAM)** indexing `sample_research_paper_rag_testing.pdf` (`num_ctx=2048`, `top_k=3`, `temperature=0.2`):
+
+| Model | Memory Footprint | Cold Grounded Query Wall | Warm Grounded / Absent Gen | Citation Accuracy | Selected Role |
+|---|---|---|---|---|---|
+| **`qwen3:1.7b`** (`think=False`, `num_predict=384`) | **1.5 GB (100% GPU)** | `65.49 s` (`load=41.69s`, `gen=0.45s`) | **`0.17–0.45 s` gen** (`3.16–3.61 s` total) | Verified `[Source 1]` (grounded) & `0` citations (absent) | **Default fast model** |
+| `llama3.2:1b` (`num_predict=384`) | 1.4 GB (100% GPU) | `31.59 s` (`load=12.56s`, `gen=0.25s`) | `0.20–0.25 s` gen | **Missed `[Source 1]` citation** on grounded question | Rejected for weak citations |
+| `qwen3:4b` (`num_predict=1536`) | 3.2 GB (28% CPU / 72% GPU, RAM ~587 MB free) | `56.58 s` (`load=6.67s`, `gen=44.05s`) | `24.87–44.05 s` gen (`29.77 s` total absent) | Verified `[Source 1]` (grounded) & `0` citations (absent) | Optional fallback |
+
+- **Top-K Retrieval Benchmark (`qwen3:1.7b` warm, `think=False`, `num_ctx=2048`, `num_predict=384`):**
+  - `top_k=2`: `432` prompt tokens, `3.72 s` wall, `[Source 1]` verified
+  - `top_k=3` (**selected default**): `524` prompt tokens, `3.16 s` wall (`17.0 ms` retrieval, `372.5 ms` gen), `[Source 1]` verified
+  - `top_k=5`: `766` prompt tokens, `3.67 s` wall (`15.7 ms` retrieval, `569.1 ms` gen), `[Source 1]` verified
+- **Low-Memory & Concurrency Architecture:**
+  - Single-slot async FIFO `GenerationQueueManager` serializes Ollama requests (`max_concurrent_generations = 1`) so FAISS retrieval runs concurrently without loading parallel LLM contexts or exhausting RAM, and releases slots safely on timeout or client disconnect (`499`). In live concurrent two-query verification with `qwen3:1.7b`, both queries completed sequentially in **`18.98 s` total wall time** (`1.70 s` warm second-request Ollama roundtrip).
+  - Shared SentenceTransformer `Embedder` singleton + `OPENBLAS_NUM_THREADS=1` / `OMP_NUM_THREADS=1` / `MKL_NUM_THREADS=1` prevent duplicate weight allocations and OpenBLAS buffer exhaustion (~`396 MB` backend RSS).
+  - Frontend pauses Sidebar `/health` polling when tabs are hidden and uses `60s` intervals, polling `/api/query/status` only during active requests.
 
 ---
 
@@ -355,5 +371,6 @@ RUN_LIVE_OLLAMA_TESTS=1 pytest -k "test_live_ollama" -v
 - [x] **Milestones 1–4:** PyMuPDF loader, metadata-preserving chunker, `all-MiniLM-L6-v2` embedder, FAISS `IndexFlatIP`, grounded Ollama Qwen3 4B RAG engine.
 - [x] **Milestones 5.1–5.7:** FastAPI document management, indexing, semantic search, atomic disk snapshots, grounded query API, and end-to-end backend tests.
 - [x] **Milestone 6.1:** Next.js 15 App Router frontend foundation (`/dashboard`, `/documents`, `/upload`, `/chat`, `/settings`).
-- [x] **Milestone 6.2 (Current):** End-to-end audit, RAG pipeline instrumentation & Qwen3 latency/timeout fixes, `/api/diagnostics`, upload retry & partial-success flows, chat timer/cancel/retry & markdown citations, CORS/validation hardening, test isolation, and live Ollama verification.
+- [x] **Milestone 6.2:** End-to-end audit, RAG pipeline instrumentation, `/api/diagnostics`, upload retry & partial-success flows, chat timer/cancel/retry & markdown citations, CORS/validation hardening, and test isolation.
+- [x] **Milestone 6.3 (Current):** 8 GB RAM optimization — fair model & `top_k` benchmarks selecting `qwen3:1.7b` (`think=False`, `num_ctx=2048`, `num_predict=384`, `top_k=3`) with `qwen3:4b` fallback, single-slot async FIFO `GenerationQueueManager` (`/api/query/status`), client disconnect/timeout cleanup, RAM/RSS telemetry, BLAS thread caps, and Chat model selector & queue UX.
 - [ ] **Future Roadmap:** Token-level SSE streaming with post-stream citation reconciliation, OCR fallback for scanned PDFs, and multi-collection / workspace filtering.
