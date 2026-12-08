@@ -78,6 +78,9 @@ class VectorStorePersistenceError(VectorStoreServiceError):
     pass
 
 
+_UNSET_INDEX_DIR: Any = object()
+
+
 class VectorStoreService:
     """Centralized service managing the shared in-memory FAISSVectorStore instance
     with thread-safe execution and reliable versioned disk persistence.
@@ -97,7 +100,7 @@ class VectorStoreService:
     def __init__(
         self,
         dimension: int = DEFAULT_EMBEDDING_DIMENSION,
-        index_dir: Optional[Union[str, Path]] = DEFAULT_INDEX_DIR,
+        index_dir: Optional[Union[str, Path]] = _UNSET_INDEX_DIR,
     ) -> None:
         """Initializes the VectorStoreService.
 
@@ -120,8 +123,9 @@ class VectorStoreService:
         # Maps filename -> chunk_count
         self._document_chunk_counts: Dict[str, int] = OrderedDict()
 
-        if index_dir is not None:
-            self.index_dir: Optional[Path] = Path(index_dir)
+        resolved_dir = DEFAULT_INDEX_DIR if index_dir is _UNSET_INDEX_DIR else index_dir
+        if resolved_dir is not None:
+            self.index_dir: Optional[Path] = Path(resolved_dir)
             self.snapshots_dir: Optional[Path] = self.index_dir / SNAPSHOTS_DIR_NAME
             self.current_file: Optional[Path] = self.index_dir / CURRENT_FILE_NAME
         else:
@@ -881,9 +885,6 @@ class VectorStoreService:
 # Singleton instance management for FastAPI dependency injection
 _vector_store_service_instance: Optional[VectorStoreService] = None
 _singleton_lock: threading.Lock = threading.Lock()
-
-
-_UNSET_INDEX_DIR: Any = object()
 
 
 def get_vector_store_service(

@@ -6,6 +6,7 @@ Ollama (Qwen3 4B), citation verification, and per-stage performance telemetry.
 """
 
 import logging
+import os
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -33,6 +34,13 @@ from src.rag_engine import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+DEFAULT_QUERY_TEMPERATURE: float = float(os.getenv("OLLAMA_TEMPERATURE", "0.2"))
+DEFAULT_QUERY_GENERATION_OPTIONS: Dict[str, Any] = {
+    "top_p": 0.95,
+    "top_k": 20,
+}
 
 
 class QueryServiceError(Exception):
@@ -75,7 +83,7 @@ class QueryService:
         model_name: str = DEFAULT_MODEL_NAME,
         ollama_host: Optional[str] = None,
         client: Optional[Any] = None,
-        temperature: float = DEFAULT_TEMPERATURE,
+        temperature: float = DEFAULT_QUERY_TEMPERATURE,
         top_k: int = DEFAULT_TOP_K,
         system_prompt: Optional[str] = None,
         generation_options: Optional[Dict[str, Any]] = None,
@@ -97,7 +105,11 @@ class QueryService:
         self.temperature: float = float(temperature)
         self.top_k: int = top_k
         self.system_prompt: str = system_prompt or DEFAULT_SYSTEM_PROMPT
-        self.generation_options: Dict[str, Any] = generation_options or {}
+        self.generation_options: Dict[str, Any] = (
+            dict(DEFAULT_QUERY_GENERATION_OPTIONS)
+            if generation_options is None
+            else generation_options
+        )
         self.timeout: float = DEFAULT_OLLAMA_TIMEOUT if timeout is None else float(timeout)
         self.keep_alive: str = keep_alive or DEFAULT_KEEP_ALIVE
         self._rag_engine_cache: Optional[RAGEngine] = None

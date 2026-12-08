@@ -1,368 +1,359 @@
 # RAG-Based AI Research Assistant
 
-An AI-powered research assistant built using Retrieval-Augmented Generation (RAG). The system allows researchers and students to upload multiple academic papers in PDF format, ask natural language questions, and receive accurate answers strictly grounded in the retrieved passages—complete with source document names and page numbers.
+A local-first, Retrieval-Augmented Generation (RAG) web application for uploading academic PDF research papers, indexing semantic passages in FAISS, and asking natural-language research questions answered by a local Ollama LLM (`qwen3:4b`) with verified, anti-fabrication document and page citations.
 
-## Tech Stack
+---
 
+## 1. Project Overview
+
+Researchers and students frequently need to extract exact facts and cross-reference findings across multiple PDFs without risking hallucinated quotes or invented citations. This application pairs a Python/FastAPI RAG engine with a Next.js 15 web workspace:
+
+- All PDF parsing, chunking, embedding generation, vector indexing, and LLM inference run **100% locally** on your machine.
+- Every generated answer is constrained to retrieved document passages (`[Source 1]`, `[Source 2]`, ...), and citations are resolved exclusively against verified chunk metadata stored in FAISS (`filename`, `1-based page_number`, `chunk_id`, `score`, and passage text).
+- When the uploaded documents do not contain enough evidence, the system explicitly reports insufficient information rather than guessing.
+
+---
+
+## 2. Key Features
+
+- **PDF Upload & Validation:** Drag-and-drop PDF upload (`<= 25 MB`) with extension checks, `%PDF-` magic-header verification, PyMuPDF structural validation, empty/scanned PDF detection, atomic file publication, and duplicate prevention (`409 Conflict`).
+- **Sliding-Window Chunking with Provenance:** Extracts text page-by-page using PyMuPDF and splits pages into 500-character overlapping chunks (100-character overlap) while preserving filename, 1-based page numbers, and chunk indices.
+- **Semantic Vector Search & Persistent FAISS Index:** Generates 384-dimensional L2-normalized embeddings using `sentence-transformers/all-MiniLM-L6-v2` and stores them in FAISS `IndexFlatIP` (cosine similarity) with atomic versioned disk snapshots (`data/faiss_index/`) and automatic startup restoration.
+- **Grounded AI Research Chat:** Interactive chat workspace supporting configurable Top-K retrieval (`3`, `5`, `10`), live elapsed timer, request cancellation (`AbortController`), recoverable error/timeout retry, formatted answers, expandable verified citation cards, and full retrieved-context inspection.
+- **Live System Diagnostics:** `/api/diagnostics` endpoint and Settings UI reporting FastAPI health, FAISS document/chunk counts, Ollama reachability, `qwen3:4b` model installation status, and an on-demand live generation probe.
+- **Per-Stage Performance Telemetry:** Correlation-ID-tagged logging (`request_id`) and millisecond timing breakdowns (`validation_ms`, `embedding_ms`, `retrieval_ms`, `context_ms`, `ollama_roundtrip_ms`, `citation_ms`, `serialization_ms`) returned on `POST /api/query`.
+
+---
+
+## 3. Architecture
+
+```text
+┌─────────────────────────────┐         HTTP / JSON          ┌──────────────────────────────────┐
+│   Next.js 15 Web Frontend   │ ◄──────────────────────────► │        FastAPI Backend           │
+│  (/dashboard, /documents,   │   (CORS / local :8000)       │   backend/main.py (Single-Worker)│
+│   /upload, /chat, /settings)│                              └───────────────┬──────────────────┘
+└─────────────────────────────┘                                              │
+                                         ┌───────────────────────────────────┴──────────────────────────────────┐
+                                         ▼                                                                      ▼
+                        ┌──────────────────────────────────┐                                   ┌─────────────────────────────────┐
+                        │  Document & Vector Store Service │                                   │          Query Service          │
+                        │  - PyMuPDF page text extraction  │                                   │  - Shared Embedder singleton    │
+                        │  - 500-char / 100-overlap chunks │                                   │  - Thread-safe FAISS retrieval  │
+                        │  - all-MiniLM-L6-v2 (384-d)      │                                   │  - Grounded prompt builder      │
+                        │  - FAISS IndexFlatIP + snapshots │                                   │  - Ollama qwen3:4b inference    │
+                        └──────────────────────────────────┘                                   │  - Anti-fabrication validator   │
+                                                                                               └─────────────────────────────────┘
+```
+
+---
+
+## 4. Complete Technology Stack
+
+### Backend
 - **Language:** Python 3.12+
-- **PDF Extraction:** [PyMuPDF](https://pymupdf.readthedocs.io/)
-- **Embeddings:** [Sentence Transformers](https://www.sbert.net/) (`sentence-transformers/all-MiniLM-L6-v2`)
-- **Vector Search:** [FAISS](https://github.com/facebookresearch/faiss) (`IndexFlatIP`)
-- **Local LLM:** [Ollama](https://ollama.com/) with **Qwen3 4B** (`qwen3:4b`)
-- **Frontend UI:** Streamlit (Planned for Milestone 5)
-- **Testing:** pytest
+- **API Framework:** FastAPI + Uvicorn
+- **PDF Extraction:** PyMuPDF (`pymupdf`)
+- **Embeddings:** Sentence Transformers (`sentence-transformers/all-MiniLM-L6-v2`, 384-d)
+- **Vector Store:** FAISS (`faiss-cpu`, `IndexFlatIP`)
+- **Local LLM:** Ollama (`qwen3:4b`)
+- **Testing:** `pytest` + `httpx` (`ASGITransport`)
+
+### Frontend
+- **Framework:** Next.js 15 (App Router) + React 19
+- **Language:** TypeScript 5
+- **Styling:** Tailwind CSS 4 (Dark Oxford-Blue theme)
+- **Icons:** Lucide React
+- **Testing & Linting:** Node.js built-in test runner (`node --test`), ESLint 9, `tsc --noEmit`
 
 ---
 
-## Project Structure
+## 5. Repository Structure
 
 ```text
-ai-research-assistant/
-│
+RAG-Based-AI-Research-Assistant/
 ├── backend/
-│   ├── main.py             # FastAPI entrypoint with lifespan startup restoration
-│   ├── schemas.py          # Pydantic request/response models
+│   ├── main.py                  # FastAPI entrypoint, lifespan index restoration, CORS, /health
+│   ├── schemas.py               # Pydantic request/response models & validation constraints
 │   ├── routers/
-│   │   ├── documents.py    # Document upload, indexing, and semantic search endpoints
-│   │   └── query.py        # Grounded RAG question-answering endpoint
+│   │   ├── documents.py         # Upload, list, process, embed, index, search, delete endpoints
+│   │   └── query.py             # Grounded RAG query (/api/query) & diagnostics (/api/diagnostics)
 │   └── services/
-│       ├── vector_store.py # Persistent FAISS vector store service
-│       └── query.py        # RAG query service coordinating retrieval and generation
-│
-├── data/
-│   ├── demo/               # Sample demonstration PDFs
-│   ├── uploads/            # Temporary storage for uploaded PDFs
-│   └── faiss_index/        # Serialized FAISS vector index & metadata snapshots
-│
-├── examples/
-│   └── rag_pipeline_demo.py # Complete end-to-end question-answering CLI demo
-│
+│       ├── vector_store.py      # Thread-safe FAISS IndexFlatIP service & atomic snapshots
+│       └── query.py             # Orchestrated RAG query service with stage telemetry
 ├── src/
-│   ├── __init__.py         # Package exports
-│   ├── config.py           # Configuration parameters
-│   ├── pdf_loader.py       # Page-by-page text extraction with 1-based page metadata
-│   ├── chunker.py          # Sliding-window chunker with page tracking & lineage
-│   ├── embedder.py         # SentenceTransformer dense embeddings (384-d, L2-normalized)
-│   ├── vector_store.py     # FAISS vector store manager (IndexFlatIP cosine similarity)
-│   └── rag_engine.py       # Grounded RAG engine connecting FAISS to Ollama & Qwen3 4B
-│
+│   ├── pdf_loader.py            # Page-by-page PyMuPDF text extraction (1-based page numbers)
+│   ├── chunker.py               # Sliding-window text chunker (500 chars / 100 overlap)
+│   ├── embedder.py              # Cached SentenceTransformer wrapper + shared singleton helper
+│   ├── vector_store.py          # Core FAISS vector store wrapper
+│   └── rag_engine.py            # Ollama Qwen3 4B RAG engine, timeouts, citation resolver, diagnostics
+├── frontend/
+│   ├── app/
+│   │   ├── dashboard/page.tsx   # Library metrics, recent documents, quick actions
+│   │   ├── documents/page.tsx   # Document table, filter, index/chunk/delete, semantic search
+│   │   ├── upload/page.tsx      # Drag-and-drop upload, auto-indexing, partial-failure retry
+│   │   ├── chat/page.tsx        # Grounded AI Research Chat with timer, cancel, retry, citations
+│   │   └── settings/page.tsx    # Real-time FastAPI, FAISS, and Ollama diagnostics
+│   ├── components/              # Reusable layout, dashboard, documents, upload, and chat UI
+│   ├── lib/                     # Typed API client (api.ts) and formatting utilities (utils.ts)
+│   ├── types/api.ts             # TypeScript interfaces matching FastAPI schemas
+│   └── __tests__/               # Frontend unit & contract tests
 ├── tests/
-│   ├── __init__.py
-│   ├── test_pdf_loader.py             # Unit tests for PDF parsing and error handling
-│   ├── test_chunker.py                # Unit tests for text chunking and metadata preservation
-│   ├── test_embedder.py               # Unit tests for embedding generation
-│   ├── test_vector_store.py           # Unit tests for FAISS indexing and retrieval
-│   ├── test_rag_engine.py             # Unit, e2e, and live integration tests for RAG engine
-│   ├── test_api_documents.py          # Tests for document upload and deletion APIs
-│   ├── test_api_embeddings.py         # Tests for standalone embedding generation API
-│   ├── test_api_indexing.py           # Tests for document indexing and semantic search APIs
-│   ├── test_vector_store_service.py   # Tests for VectorStoreService
-│   ├── test_vector_store_persistence.py # Tests for atomic persistence and restoration
-│   ├── test_api_query.py              # Tests for grounded RAG query API and citations
-│   └── test_backend_integration.py    # Complete end-to-end backend integration tests
-│
-├── requirements.txt        # Project dependencies (including ollama)
-└── README.md               # Project documentation
+│   ├── conftest.py              # Test session isolation (protects data/faiss_index/)
+│   ├── test_*.py                # Backend unit, API, persistence, diagnostics & e2e tests
+├── data/
+│   ├── uploads/                 # Uploaded PDF storage (gitignored except .gitkeep)
+│   └── faiss_index/             # Serialized FAISS snapshots & CURRENT pointer (gitignored)
+├── examples/
+│   └── rag_pipeline_demo.py     # Standalone CLI demo script
+├── .env.example                 # Backend environment variable placeholders
+├── requirements.txt             # Python dependencies
+└── README.md                    # Project documentation
 ```
 
 ---
 
-## Milestone 4: RAG Engine with Ollama & Qwen3 4B
+## 6. Prerequisites
 
-### What the RAG Engine Does
-
-The `RAGEngine` connects document retrieval to local text generation in a clean, decoupled architecture:
-
-```
-[User Question]
-       │
-       ▼
-[Embedder] ────────────► Generates 384-dimensional query vector
-       │
-       ▼
-[FAISS Vector Store] ──► Retrieves Top-K most similar text chunks
-       │
-       ▼
-[Retrieved Sources] ───► Preserves document, 1-based page, and similarity scores
-       │
-       ▼
-[Grounded Prompt] ─────► Injects context passages with strict grounding instructions
-       │
-       ▼
-[Ollama (Qwen3 4B)] ───► Local LLM produces factual answer attributing sources
-       │
-       ▼
-[Python Validator] ────► Verifies and maps citations against real chunks (Anti-Fabrication)
-       │
-       ▼
-[RAGResponse] ─────────► Returns answer + verified citation provenance metadata
-```
-
-### Key Design & Grounding Principles
-
-1. **Strict Context Grounding:** The system prompt explicitly instructs the model to answer using *only* the supplied document passages and to state clearly when the passages do not contain sufficient evidence.
-2. **Citation Provenance & Anti-Fabrication:** The model is never trusted to invent filenames, page numbers, or citations. Citations are referenced using stable markers like `[Source 1]`, `[Source 2]`. Python code validates and maps these markers exclusively to genuine `RetrievedSource` objects from FAISS. Any hallucinated file names or out-of-range references are ignored.
-3. **Graceful Handling of Empty State:** If the vector store contains no documents or retrieval yields zero matches, the engine returns an honest, grounded message without wasting compute on an LLM call.
-4. **Configurable Parameters:** Model name (default `qwen3:4b`), temperature (default `0.0`), top-k retrieval count (default `5`), and generation parameters (e.g., `num_predict`) are fully configurable.
+- **Python:** 3.12 or higher
+- **Node.js:** 18+ (verified with Node v24.11.1) and `npm`
+- **Ollama:** Installed locally ([https://ollama.com/download](https://ollama.com/download)) with `qwen3:4b` pulled
 
 ---
 
-## Milestone 5: FastAPI Backend & Vector Store Persistence
+## 7. Python Environment Setup
 
-The system provides a high-performance FastAPI backend service managing document uploads, text extraction, semantic chunking, dense vector embeddings, and persistent similarity search.
-
-### Vector Store Persistence Architecture (Milestone 5.5.3)
-
-To ensure that indexed academic papers and metadata survive backend restarts, `VectorStoreService` implements an atomic, versioned snapshot persistence architecture:
-
-```text
-data/faiss_index/
-├── CURRENT                     # Atomic text pointer storing active generation ID
-└── snapshots/
-    └── snapshot-<timestamp_ns>/
-        ├── index.faiss         # Native binary FAISS IndexFlatIP index
-        └── metadata.json       # Validated JSON ledger of documents and chunks
-```
-
-#### Key Persistence Features & Guarantees
-
-1. **Native FAISS & JSON Ledger:** Native binary serialization via `faiss.write_index()` and `faiss.read_index()` paired with human-readable, schema-validated JSON (`metadata.json`). Python `pickle` is strictly avoided.
-2. **Atomic Pointer Publication:** New snapshots are written and thoroughly validated in isolated snapshot directories before publication. Publication is achieved atomically on the same filesystem by writing to a temporary file (`CURRENT.tmp`) and swapping it with `CURRENT` using `os.replace()`.
-3. **Write-Through Auto-Saving with Rollback:** Ingesting documents via `POST /api/documents/{filename}/index` automatically persists a new snapshot. If snapshot persistence or publication fails, all in-memory changes (FAISS vectors and chunk metadata) are rolled back to the previous consistent state.
-4. **Startup Restoration (FastAPI Lifespan):** When the FastAPI backend boots up, the modern `lifespan(app: FastAPI)` context manager automatically detects the active snapshot, validates schema and dimension compatibility, and restores vectors, chunk lineage, and document tracking ledgers into memory before accepting incoming requests.
-5. **Fail-Fast Integrity Verification:** If `CURRENT` points to missing, corrupted, or dimension-incompatible index files, startup fails fast with a explicit `RuntimeError` rather than silently discarding state.
-6. **Snapshot Pruning & Backup Retention:** Conservative snapshot cleanup retains the active snapshot plus one previous backup snapshot (`KEEP_PREVIOUS_SNAPSHOTS = 1`), preventing unbounded disk growth while preserving rollback recovery options.
-7. **Cleared State Persistence:** Calling `clear()` on the service persists an empty snapshot to disk so that cleared documents remain cleared after a backend restart. Full disk reset can be performed via `service.purge_disk()`.
-
-#### Deployment Notice (Single-Worker Requirement)
-
-> [!IMPORTANT]
-> The internal `threading.Lock` protects concurrent requests across worker threads within a **single Python process** (e.g., standard FastAPI/Uvicorn deployment or Starlette worker threads).
-> In a multi-worker deployment (`uvicorn main:app --workers N`), worker processes do not share process memory; concurrent index mutations across independent workers require a centralized vector database or distributed lock. For production deployments with this architecture, run a single Uvicorn worker process.
-
-### Grounded RAG Query API (Milestone 5.6)
-
-The RAG Query API (`POST /api/query`) connects semantic vector retrieval directly to local LLM generation, providing grounded answers strictly substantiated by retrieved passages from uploaded and indexed PDFs.
-
-#### API Endpoint
-
-`POST /api/query`
-
-**Request Body (`QueryRequest`):**
-```json
-{
-  "question": "What is quantum entanglement and how does it relate to Bell inequalities?",
-  "top_k": 5
-}
-```
-
-- `question` (string, required): Non-empty, non-whitespace user question.
-- `top_k` (integer, optional, default: 5, range: 1–100): Number of relevant document chunks to retrieve for LLM synthesis.
-
-**Response Body (`QueryResponse`):**
-```json
-{
-  "question": "What is quantum entanglement and how does it relate to Bell inequalities?",
-  "answer": "Quantum entanglement is a physical phenomenon where pairs of particles interact such that their quantum states cannot be described independently [Source 1]. This behavior violates classical local realism as demonstrated by Bell inequality experiments [Source 2].",
-  "model": "qwen3:4b",
-  "total_citations": 2,
-  "citations": [
-    {
-      "source_id": "Source 1",
-      "document": "quantum_mechanics.pdf",
-      "source": "quantum_mechanics.pdf",
-      "page_number": 3,
-      "chunk_id": "quantum_mechanics.pdf_p3_c0",
-      "chunk_index": 0,
-      "text": "Quantum entanglement is a physical phenomenon...",
-      "score": 0.8842
-    },
-    {
-      "source_id": "Source 2",
-      "document": "bell_tests.pdf",
-      "source": "bell_tests.pdf",
-      "page_number": 12,
-      "chunk_id": "bell_tests.pdf_p12_c1",
-      "chunk_index": 1,
-      "text": "Violations of Bell inequalities demonstrate...",
-      "score": 0.8219
-    }
-  ],
-  "total_retrieved": 5,
-  "retrieved_chunks": [ ... ]
-}
-```
-
-#### Grounding & Citation Integrity Guarantees
-
-1. **Strict Context Injection:** Passages retrieved from `VectorStoreService` are passed to `RAGEngine` with explicit source identifiers (`[Source 1]`, `[Source 2]`, ...).
-2. **Anti-Fabrication Citation Resolution:** The LLM's citations are parsed and resolved strictly against the retrieved chunk set via `RAGEngine.resolve_citations()`. If the LLM produces a hallucinated citation (e.g. referencing `[Source 99]`), it is filtered out. Only verified sources with full provenance (document filename, 1-based page number, chunk ID, chunk index, text, and cosine similarity score) are returned.
-3. **Graceful Empty State Handling:** When no documents have been indexed or no passages match the query, the API returns an honest grounded answer with 0 citations and 0 retrieved chunks without failing or invoking the LLM runtime.
-4. **Resilient Error Responses:**
-   - `400 / 422`: Empty/whitespace questions or invalid `top_k` parameter values.
-   - `503 Service Unavailable`: Ollama service offline (`QueryOllamaConnectionError`) or requested model not pulled (`QueryOllamaModelNotFoundError`).
-   - `500 Internal Server Error`: Unexpected internal generation, search, or embedding errors.
-
-### Complete Backend Integration & End-to-End Workflow (Milestone 5.7)
-
-The backend integrates document ingestion, semantic chunking, embedding generation, persistent vector search, and grounded LLM generation into a unified end-to-end pipeline:
-
-```
-[1. Upload PDF] ────────► Validates %PDF- header, file size <= 25MB, saves to data/uploads/
-       │
-[2. Extract & Chunk] ───► Page-by-page text extraction with sliding-window chunking
-       │
-[3. Generate Vectors] ──► 384-d L2-normalized embeddings via all-MiniLM-L6-v2
-       │
-[4. Index in FAISS] ────► Atomic insertion into IndexFlatIP and versioned disk snapshot
-       │
-[5. Semantic Search] ───► Top-K cosine similarity retrieval over chunk embeddings
-       │
-[6. RAG Query API] ─────► Grounded answer generation via Qwen3 4B + citation verification
-       │
-[7. Document Deletion] ─► Removes PDF from disk and evicts vectors from FAISS + disk snapshot
-       │
-[8. Restart Recovery] ──► FastAPI lifespan automatically restores index snapshot on startup
-```
-
-#### Complete API Endpoint Reference
-
-| Method | Endpoint | Request Model | Response Model | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/health` | — | `dict` | Service health status and version |
-| `POST` | `/api/documents/upload` | `multipart/form-data` | `UploadResponse` (201) | Upload and validate PDF document |
-| `GET` | `/api/documents` | — | `DocumentListResponse` (200) | List all uploaded documents with metadata |
-| `DELETE` | `/api/documents/{filename}` | — | `DeleteResponse` (200) | Delete document and evict chunks from vector store |
-| `POST` | `/api/documents/{filename}/process` | Query params | `ProcessDocumentResponse` (200) | Extract text and compute overlapping chunks |
-| `POST` | `/api/documents/{filename}/embed` | Query params | `DocumentEmbedResponse` (200) | Generate vector embeddings for validation |
-| `POST` | `/api/documents/{filename}/index` | Query params | `DocumentIndexResponse` (200) | Index document into FAISS & save disk snapshot |
-| `GET` | `/api/documents/index/status` | — | `IndexStatusResponse` (200) | Diagnostic counts and indexed document list |
-| `POST` | `/api/documents/search` | `SearchRequest` (JSON) | `SearchResponse` (200) | Semantic similarity search over indexed chunks |
-| `POST` | `/api/query` | `QueryRequest` (JSON) | `QueryResponse` (200) | Grounded question-answering with citations |
-
-#### Document Deletion & Vector Store Consistency
-
-Deleting a document via `DELETE /api/documents/{filename}`:
-1. Deletes the physical PDF file from `data/uploads/`.
-2. Automatically evicts the document's vector embeddings from `FAISSVectorStore` (`IndexFlatIP.remove_ids()`).
-3. Prunes chunk metadata while preserving relative index alignment.
-4. Updates the document ledger and persists a new atomic snapshot to disk.
-5. Enables immediate re-uploading and re-indexing of the same filename without `409 Conflict` errors.
-
-#### Running the Backend Server
-
-Start the FastAPI application with Uvicorn:
-```bash
-uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
-```
-Interactive OpenAPI documentation will be accessible at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+1. Clone the repository:
+   ```bash
+   git clone https://github.com/aryan-acharya/RAG-Based-AI-Research-Assistant.git
+   cd RAG-Based-AI-Research-Assistant
+   ```
+2. Create and activate a virtual environment (or use your Conda/Python 3.12 environment):
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+   On Linux/macOS:
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   ```
+3. Install Python dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
 
 ---
 
-## Setting Up Ollama & Qwen3 4B
+## 8. Frontend Installation
 
-### 1. Verify Ollama Installation
-
-Check that Ollama is installed on your system:
 ```bash
-ollama --version
-```
-If not installed, download it from [https://ollama.com/download](https://ollama.com/download).
-
-### 2. Verify or Download Qwen3 4B
-
-Check which models are currently available:
-```bash
-ollama list
-```
-
-If `qwen3:4b` is not listed, download it:
-```bash
-ollama pull qwen3:4b
-```
-
-### 3. Ensure the Ollama Service Is Running
-
-On Windows, Ollama typically runs in the system tray. If starting manually:
-```bash
-ollama serve
+cd frontend
+npm install
 ```
 
 ---
 
-## Getting Started
+## 9. Ollama Installation and Model Setup
 
-### 1. Clone the repository
-```bash
-git clone https://github.com/aryan-acharya/RAG-Based-AI-Research-Assistant.git
-cd RAG-Based-AI-Research-Assistant
-```
+1. Verify Ollama is installed:
+   ```bash
+   ollama --version
+   ```
+2. Pull the default local LLM (`qwen3:4b`):
+   ```bash
+   ollama pull qwen3:4b
+   ```
+3. Ensure the Ollama service is running (on Windows, Ollama normally runs in the system tray; otherwise start manually):
+   ```bash
+   ollama serve
+   ```
+4. Confirm `qwen3:4b` is listed:
+   ```bash
+   ollama list
+   ```
 
-### 2. Set up virtual environment
-```bash
-python -m venv .venv
-# On Windows (PowerShell):
-.\.venv\Scripts\Activate.ps1
-# On Linux/macOS:
-source .venv/bin/activate
-```
+---
 
-### 3. Install dependencies
-```bash
-pip install -r requirements.txt
+## 10. Environment Variables
+
+### Backend (`.env.example` in repository root)
+Optional environment variables (defaults work out of the box for local development):
+
+| Variable | Default | Description |
+|---|---|---|
+| `OLLAMA_HOST` | `http://localhost:11434` | Local Ollama API base URL |
+| `OLLAMA_MODEL` | `qwen3:4b` | Ollama model tag used for generation |
+| `OLLAMA_TIMEOUT_SECONDS` | `180.0` | Timeout for Ollama chat requests |
+| `OLLAMA_NUM_PREDICT` | `2048` | Max generated tokens (thinking + answer) |
+| `OLLAMA_NUM_CTX` | `3072` | Context window size passed to Ollama |
+| `OLLAMA_TEMPERATURE` | `0.2` | Sampling temperature for `QueryService` (avoids greedy Qwen3 loops while staying factual) |
+| `OLLAMA_KEEP_ALIVE` | `10m` | Keeps model loaded in memory between queries |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowed CORS origins |
+| `LOG_LEVEL` | `INFO` | Logging verbosity (`INFO`, `DEBUG`, `WARNING`) |
+
+### Frontend (`frontend/.env.example`)
+Copy `frontend/.env.example` to `frontend/.env.local` if you need to customize the backend URL:
+```env
+NEXT_PUBLIC_BACKEND_URL=http://127.0.0.1:8000
 ```
 
 ---
 
-## Running Tests
+## 11. Backend Startup
 
-### Standard Unit & End-to-End Tests (No live LLM or network required)
+From the repository root (single worker recommended for in-memory FAISS consistency):
 
-All unit and mocked end-to-end tests run fast and offline:
+```bash
+uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+Or run directly:
+```bash
+python backend/main.py
+```
+Interactive OpenAPI docs: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+
+---
+
+## 12. Frontend Startup
+
+From `frontend/`:
+
+```bash
+npm run dev
+```
+Open [http://localhost:3000](http://localhost:3000) in your browser (automatically redirects to `/dashboard`).
+
+For production mode:
+```bash
+npm run build
+npm run start
+```
+
+---
+
+## 13. API Endpoint Reference
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/health` | Fast backend liveness check |
+| `GET` | `/api/diagnostics` | Backend, FAISS vector store, and Ollama readiness (`?test_generation=true` for live LLM probe) |
+| `POST` | `/api/documents/upload` | Upload and validate a PDF (`multipart/form-data`, max 25 MB) |
+| `GET` | `/api/documents` | List uploaded PDFs with size, page count, and upload timestamp |
+| `DELETE` | `/api/documents/{filename}` | Delete PDF from disk and evict its vectors from FAISS |
+| `POST` | `/api/documents/{filename}/process` | Extract text and return chunking statistics |
+| `POST` | `/api/documents/{filename}/embed` | Generate dense 384-d embeddings for diagnostics |
+| `POST` | `/api/documents/{filename}/index` | Extract, chunk, embed, index into FAISS, and persist snapshot |
+| `GET` | `/api/documents/index/status` | Return indexed document count, chunk count, and per-document counts |
+| `POST` | `/api/documents/search` | Semantic vector similarity search (`query`, `top_k`) |
+| `POST` | `/api/query` | Grounded RAG question answering with verified citations and timings |
+
+---
+
+## 14. How to Upload and Index a PDF
+
+1. Open **Upload PDF** (`/upload`) from the sidebar.
+2. Drag and drop a `.pdf` file (or click to browse; max 25 MB).
+3. Keep **"Automatically extract text, embed, and index in FAISS after upload"** checked (or uncheck to store first and index later from `/documents`).
+4. Click **Upload & Index Paper**. The UI shows separate progress for Step 1 (Upload) and Step 2 (FAISS Indexing).
+5. If upload succeeds but indexing fails (e.g., scanned PDF or transient error), the UI displays an amber partial-success card with a **Retry Indexing** button.
+
+---
+
+## 15. How to Query Research Papers
+
+1. Ensure at least one PDF shows **Indexed in FAISS** on `/documents` or `/dashboard`.
+2. Open **AI Research Chat** (`/chat`).
+3. Choose the retrieval depth (`Top 3`, `Top 5`, or `Top 10` chunks) in the header.
+4. Type a question and press **Enter** (or click **Send**).
+5. While waiting, a live elapsed-time counter and **Cancel** button are shown. If a request times out or fails, click **Retry Question** without retyping.
+
+---
+
+## 16. Citation Behavior
+
+- Every retrieved chunk passed to Qwen3 is labeled `[Source 1]`, `[Source 2]`, etc.
+- After generation, `resolve_citations()` in `src/rag_engine.py` validates bracketed source markers against the genuine retrieved chunks.
+- Out-of-range markers (e.g., `[Source 99]`) and non-source labels (e.g., `[Table 1]`, `[Figure 2]`) are ignored.
+- Each citation card in `/chat` displays the **verified document filename**, **1-based page number**, **cosine similarity percentage**, **chunk ID**, and **exact quoted passage text**.
+- You can also expand **"View full retrieved context"** to inspect all retrieved chunks, even if not cited.
+
+---
+
+## 17. Running Backend Tests
+
+Run the fast offline backend suite (mocked Ollama; isolated temporary directories so `data/faiss_index/` and `data/uploads/` are never touched):
 ```bash
 pytest
 ```
-*Expected: 205 passed, 3 skipped.*
 
-### Running the Live Ollama Integration Test
+---
 
-To test live generation with your local Ollama `qwen3:4b` instance:
+## 18. Running Frontend Tests, Linting, Type Checks & Build
+
+From `frontend/` (or using `--prefix frontend`):
+```bash
+npm test
+npm run lint
+npx tsc --noEmit
+npm run build
+```
+
+---
+
+## 19. Live Ollama Integration Testing
+
+With Ollama running locally and `qwen3:4b` installed:
 
 On Windows (PowerShell):
 ```powershell
 $env:RUN_LIVE_OLLAMA_TESTS="1"
-pytest -k "test_live_ollama"
+pytest -k "test_live_ollama" -v
 ```
-
 On Linux/macOS:
 ```bash
-RUN_LIVE_OLLAMA_TESTS=1 pytest -k "test_live_ollama"
+RUN_LIVE_OLLAMA_TESTS=1 pytest -k "test_live_ollama" -v
 ```
 
 ---
 
-## Running a Manual Question-Answering Demo
+## 20. Common Errors and Troubleshooting
 
-A complete end-to-end CLI demonstration is provided in `examples/rag_pipeline_demo.py`. It extracts pages from a sample PDF, chunks them, computes embeddings, indexes them in FAISS, and queries the local Ollama `qwen3:4b` model:
-
-```bash
-# Default demo question:
-python examples/rag_pipeline_demo.py
-
-# Or ask a custom question:
-python examples/rag_pipeline_demo.py "What is a qubit?"
-```
+| Symptom | Cause | Resolution |
+|---|---|---|
+| `Backend Offline` / `Failed to connect to backend server` | FastAPI server is not running on port 8000 | Start backend with `uvicorn backend.main:app --host 127.0.0.1 --port 8000` |
+| `Could not connect to the Ollama language model service` (`503`) | Ollama daemon is not running | Start Ollama (`ollama serve`) and check `/settings` |
+| `Language model 'qwen3:4b' is not installed` (`503`) | Model has not been pulled | Run `ollama pull qwen3:4b` |
+| `Document contains no extractable text` (`400`) | PDF is scanned / image-only without OCR text layer | Use a text-based PDF or run OCR before uploading |
+| `Ollama generation timed out` (`504`) | Large Top-K context or CPU-bound inference exceeded `OLLAMA_TIMEOUT_SECONDS` | Lower Top-K to `3`, click **Retry**, or raise `OLLAMA_TIMEOUT_SECONDS` |
+| `ModuleNotFoundError: No module named 'fastapi'` or `'backend'` | Wrong Python interpreter or running outside repo root | Activate the environment with `requirements.txt` installed and run from repo root |
 
 ---
 
-## Roadmap & Milestones
+## 21. Performance Diagnostics
 
-- [x] **Milestone 1:** Project setup, virtual environment, and PyMuPDF document loader with page tracking.
-- [x] **Milestone 2:** Text chunking strategy preserving document and page metadata.
-- [x] **Milestone 3:** Sentence Transformers embeddings & FAISS vector database.
-- [x] **Milestone 4:** Local Ollama (Qwen3 4B) prompt engineering and grounded RAG pipeline.
-- [x] **Milestone 5.1–5.5:** FastAPI backend, document management, indexing API, and atomic vector store persistence.
-- [x] **Milestone 5.6:** Grounded RAG Query API with verified citation resolution (`POST /api/query`).
-- [x] **Milestone 5.7:** Complete backend integration and end-to-end validation.
-- [ ] **Milestone 5.8:** Streamlit web application with multi-PDF upload and citation inspector.
-- [ ] **Milestone 6:** Evaluation, benchmarking, and advanced retrieval (hybrid search / re-ranking).
+- Each `POST /api/query` call logs stage timings under a correlation ID (e.g. `[13c32cd1ddcf]`) without logging full private document contents.
+- Measured local characteristics (`qwen3:4b` on Windows CPU/GPU split):
+  - Query embedding (`all-MiniLM-L6-v2` cached): ~`15–200 ms`
+  - FAISS `IndexFlatIP` retrieval: `< 5 ms`
+  - Grounded context construction + citation verification + JSON serialization: `< 5 ms`
+  - Ollama `qwen3:4b` inference: typically `20–155 s` depending on reasoning token length and whether the model is warm in memory (`keep_alive=10m`).
+- **Optimization note:** Using `temperature=0.2` (`top_p=0.95`, `top_k=20`) in `QueryService` prevents Qwen3's greedy-decoding (`temperature=0.0`) reasoning loops, cutting queries from >190s timeouts down to ~60–150s while preserving strict factual grounding. `num_ctx=3072` reduces KV-cache VRAM usage so more layers remain GPU-resident.
+
+---
+
+## 22. Known Limitations
+
+- **Single-worker constraint:** `VectorStoreService` protects in-memory FAISS mutations with `threading.Lock` within a single Python worker. Multi-worker Uvicorn (`--workers > 1`) is not supported without an external vector database.
+- **No OCR:** Scanned/image-only PDFs are rejected rather than OCR-processed.
+- **Non-streaming Q&A:** `POST /api/query` returns the complete validated response once citation verification finishes; `/chat` shows an elapsed-time indicator and cancel option while waiting.
+- **No multi-user auth:** Designed as a single-user local research workstation.
+
+---
+
+## 23. Completion Status and Roadmap
+
+- [x] **Milestones 1–4:** PyMuPDF loader, metadata-preserving chunker, `all-MiniLM-L6-v2` embedder, FAISS `IndexFlatIP`, grounded Ollama Qwen3 4B RAG engine.
+- [x] **Milestones 5.1–5.7:** FastAPI document management, indexing, semantic search, atomic disk snapshots, grounded query API, and end-to-end backend tests.
+- [x] **Milestone 6.1:** Next.js 15 App Router frontend foundation (`/dashboard`, `/documents`, `/upload`, `/chat`, `/settings`).
+- [x] **Milestone 6.2 (Current):** End-to-end audit, RAG pipeline instrumentation & Qwen3 latency/timeout fixes, `/api/diagnostics`, upload retry & partial-success flows, chat timer/cancel/retry & markdown citations, CORS/validation hardening, test isolation, and live Ollama verification.
+- [ ] **Future Roadmap:** Token-level SSE streaming with post-stream citation reconciliation, OCR fallback for scanned PDFs, and multi-collection / workspace filtering.
