@@ -76,8 +76,28 @@ export function Sidebar({ onCloseMobile }: SidebarProps) {
 
   useEffect(() => {
     checkHealth();
-    const interval = setInterval(checkHealth, 30000);
-    return () => clearInterval(interval);
+    const interval = setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        checkHealth();
+      }
+    }, 60000);
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        checkHealth();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    return () => {
+      clearInterval(interval);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
   }, []);
 
   return (

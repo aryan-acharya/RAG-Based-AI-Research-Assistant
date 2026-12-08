@@ -98,6 +98,27 @@ export interface CitationItem {
 export interface QueryRequest {
   question: string;
   top_k?: number;
+  model?: string;
+}
+
+export interface MemoryDiagnostics {
+  total_ram_mb: number | null;
+  available_ram_mb: number | null;
+  used_ram_percent: number | null;
+  process_rss_mb: number | null;
+}
+
+export interface GenerationQueueDiagnostics {
+  max_concurrent_generations: number;
+  active_generations: number;
+  queued_requests: number;
+  active_request_id: string | null;
+  waiting_request_ids: string[];
+  active_elapsed_ms: number | null;
+}
+
+export interface QueryQueueStatusResponse extends GenerationQueueDiagnostics {
+  memory: MemoryDiagnostics;
 }
 
 export interface QueryResponse {
@@ -143,6 +164,13 @@ export interface DiagnosticsResponse {
   chunk_size: number;
   chunk_overlap: number;
   ollama: OllamaDiagnostics;
+  default_model?: string | null;
+  default_top_k?: number | null;
+  num_ctx?: number | null;
+  num_predict?: number | null;
+  keep_alive?: string | null;
+  memory?: MemoryDiagnostics | null;
+  generation_queue?: GenerationQueueDiagnostics | null;
 }
 
 export interface ApiError {

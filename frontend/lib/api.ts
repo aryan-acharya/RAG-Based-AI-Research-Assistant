@@ -11,6 +11,7 @@ import type {
   HealthResponse,
   IndexStatusResponse,
   ProcessDocumentResponse,
+  QueryQueueStatusResponse,
   QueryRequest,
   QueryResponse,
   SearchRequest,
@@ -20,7 +21,8 @@ import type {
 
 export const DEFAULT_API_TIMEOUT_MS = 15_000;
 export const UPLOAD_TIMEOUT_MS = 120_000;
-export const QUERY_TIMEOUT_MS = 190_000;
+export const QUERY_TIMEOUT_MS = 120_000;
+export const SLOW_MODEL_QUERY_TIMEOUT_MS = 190_000;
 
 export class ApiClientError extends Error {
   public status: number;
@@ -171,12 +173,27 @@ export const apiClient = {
   },
 
   /**
-   * Comprehensive backend, FAISS, and Ollama diagnostics
+   * Comprehensive backend, FAISS, memory, queue, and Ollama diagnostics
    */
-  async getDiagnostics(testGeneration = false): Promise<DiagnosticsResponse> {
-    const query = testGeneration ? "?test_generation=true" : "";
+  async getDiagnostics(
+    testGeneration = false,
+    model?: string
+  ): Promise<DiagnosticsResponse> {
+    const params = new URLSearchParams();
+    if (testGeneration) params.set("test_generation", "true");
+    if (model) params.set("model", model);
+    const query = params.toString() ? `?${params.toString()}` : "";
     return request<DiagnosticsResponse>(`/api/diagnostics${query}`, {
       timeoutMs: testGeneration ? 55_000 : 12_000,
+    });
+  },
+
+  /**
+   * Live single-slot generation queue and host memory status
+   */
+  async getQueryStatus(): Promise<QueryQueueStatusResponse> {
+    return request<QueryQueueStatusResponse>("/api/query/status", {
+      timeoutMs: 5_000,
     });
   },
 
@@ -296,13 +313,21 @@ export const apiClient = {
    */
   async queryDocuments(
     question: string,
-    topK = 5,
-    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+    topK = 3,
+    options: { model?: string; signal?: AbortSignal; timeoutMs?: number } = {}
   ): Promise<QueryResponse> {
     const payload: QueryRequest = {
       question,
       top_k: topK,
+      ...(options.model ? { model: options.model } : {}),
     };
+
+    const isSlowFallbackModel = Boolean(
+      options.model && options.model.toLowerCase().startsWith("qwen3:4b")
+    );
+    const defaultTimeout = isSlowFallbackModel
+      ? SLOW_MODEL_QUERY_TIMEOUT_MS
+      : QUERY_TIMEOUT_MS;
 
     return request<QueryResponse>("/api/query", {
       method: "POST",
@@ -310,7 +335,7 @@ export const apiClient = {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
-      timeoutMs: options.timeoutMs ?? QUERY_TIMEOUT_MS,
+      timeoutMs: options.timeoutMs ?? defaultTimeout,
       signal: options.signal,
     });
   },

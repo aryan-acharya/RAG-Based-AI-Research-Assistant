@@ -165,7 +165,7 @@ export default function SettingsPage() {
               </div>
               <div>
                 <h3 className="text-sm font-semibold text-slate-100">
-                  Ollama &amp; Qwen3 4B Diagnostics
+                  Ollama &amp; {ollama?.configured_model || diagnostics?.default_model || "Qwen3"} Diagnostics
                 </h3>
                 <p className="text-xs text-slate-400">
                   Local LLM reachability, model installation, and generation verification
@@ -213,7 +213,7 @@ export default function SettingsPage() {
 
             <div className="flex items-center justify-between py-2 border-b border-[#15203b]">
               <span className="text-slate-300 font-medium">
-                Configured Model ({ollama?.configured_model || "qwen3:4b"})
+                Configured Model ({ollama?.configured_model || diagnostics?.default_model || "qwen3:1.7b"})
               </span>
               {!ollama ? (
                 <span className="text-slate-400 font-mono">Unknown</span>
@@ -288,10 +288,40 @@ export default function SettingsPage() {
               </span>
             </div>
 
-            <div className="flex items-center justify-between py-2">
+            <div className="flex items-center justify-between py-2 border-b border-[#15203b]">
               <span className="text-slate-300">Default Chunk Overlap</span>
               <span className="font-mono text-slate-300 bg-[#111c34] px-2.5 py-1 rounded-lg border border-[#1e2f52]">
                 {diagnostics?.chunk_overlap ?? 100} characters
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between py-2 border-b border-[#15203b]">
+              <span className="text-slate-300">Generation Queue Concurrency</span>
+              <span className="font-mono text-slate-300 bg-[#111c34] px-2.5 py-1 rounded-lg border border-[#1e2f52]">
+                Max Concurrent:{" "}
+                {diagnostics?.generation_queue?.max_concurrent_generations ?? 1}{" "}
+                ({diagnostics?.generation_queue?.active_generations ?? 0} active,{" "}
+                {diagnostics?.generation_queue?.queued_requests ?? 0} queued)
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between py-2 border-b border-[#15203b]">
+              <span className="text-slate-300">Context / Output Limits</span>
+              <span className="font-mono text-slate-300 bg-[#111c34] px-2.5 py-1 rounded-lg border border-[#1e2f52]">
+                top_k={diagnostics?.default_top_k ?? 3} • num_ctx=
+                {diagnostics?.num_ctx ?? 2048} • num_predict=
+                {diagnostics?.num_predict ?? 384} • keep_alive=
+                {diagnostics?.keep_alive ?? "5m"}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between py-2">
+              <span className="text-slate-300">Host RAM &amp; Backend RSS</span>
+              <span className="font-mono text-slate-300 bg-[#111c34] px-2.5 py-1 rounded-lg border border-[#1e2f52]">
+                {diagnostics?.memory?.available_ram_mb != null &&
+                diagnostics?.memory?.total_ram_mb != null
+                  ? `${diagnostics.memory.available_ram_mb.toFixed(0)} MB free / ${diagnostics.memory.total_ram_mb.toFixed(0)} MB (${diagnostics.memory.used_ram_percent?.toFixed(1) ?? "?"}% used) • RSS ${diagnostics.memory.process_rss_mb?.toFixed(0) ?? "?"} MB`
+                  : "Telemetry unavailable"}
               </span>
             </div>
           </div>

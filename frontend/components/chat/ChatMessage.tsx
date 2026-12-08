@@ -145,6 +145,14 @@ export function ChatMessage({ message, onRetry, isBusy = false }: ChatMessagePro
     typeof meta?.processing_time_ms === "number"
       ? (meta.processing_time_ms / 1000).toFixed(1)
       : null;
+  const queueWaitMs = meta?.timings_ms?.queue_wait_ms;
+  const retrievalMs =
+    typeof meta?.timings_ms?.embedding_ms === "number" ||
+    typeof meta?.timings_ms?.retrieval_ms === "number"
+      ? (meta?.timings_ms?.embedding_ms || 0) +
+        (meta?.timings_ms?.retrieval_ms || 0)
+      : null;
+  const ollamaMs = meta?.timings_ms?.ollama_roundtrip_ms;
 
   return (
     <div className="flex items-start gap-3 mb-6">
@@ -169,17 +177,29 @@ export function ChatMessage({ message, onRetry, isBusy = false }: ChatMessagePro
           }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#15203b]">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-semibold text-slate-200">
                 AI Research Assistant
               </span>
               <span className="text-[10px] font-mono bg-blue-500/10 text-blue-400 border border-blue-500/20 px-1.5 py-0.5 rounded">
-                {meta?.model || "qwen3:4b"}
+                {meta?.model || "qwen3:1.7b"}
               </span>
               {durationSec && (
-                <span className="inline-flex items-center gap-1 text-[10px] font-mono bg-[#111c34] text-slate-300 border border-[#1e2f52] px-1.5 py-0.5 rounded">
+                <span
+                  title={
+                    ollamaMs !== undefined
+                      ? `Retrieval: ${retrievalMs?.toFixed(0) ?? 0}ms · Queue wait: ${queueWaitMs?.toFixed(0) ?? 0}ms · LLM: ${(ollamaMs / 1000).toFixed(2)}s`
+                      : undefined
+                  }
+                  className="inline-flex items-center gap-1 text-[10px] font-mono bg-[#111c34] text-slate-300 border border-[#1e2f52] px-1.5 py-0.5 rounded"
+                >
                   <Clock className="w-2.5 h-2.5 text-slate-400" />
                   {durationSec}s
+                  {typeof queueWaitMs === "number" && queueWaitMs >= 100 && (
+                    <span className="text-amber-300">
+                      (queued {(queueWaitMs / 1000).toFixed(1)}s)
+                    </span>
+                  )}
                 </span>
               )}
             </div>

@@ -11,12 +11,15 @@ import {
   Sliders,
   Database,
   RefreshCw,
+  Cpu,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
 import { ChatMessage, ChatMessageData } from "@/components/chat/ChatMessage";
 import { ChatInput } from "@/components/chat/ChatInput";
 import { apiClient, ApiClientError } from "@/lib/api";
-import { IndexStatusResponse } from "@/types/api";
+import { IndexStatusResponse, QueryQueueStatusResponse } from "@/types/api";
+
+const DEFAULT_FALLBACK_MODELS = ["qwen3:1.7b", "qwen3:4b", "llama3.2:1b"];
 
 const STARTER_QUESTIONS = [
   "What are the main research contributions and findings of the papers?",
@@ -30,27 +33,48 @@ export default function ChatPage() {
   const [inputValue, setInputValue] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [topK, setTopK] = useState(5);
+  const [topK, setTopK] = useState(3);
+  const [selectedModel, setSelectedModel] = useState("qwen3:1.7b");
+  const [availableModels, setAvailableModels] = useState<string[]>(DEFAULT_FALLBACK_MODELS);
+  const [queueStatus, setQueueStatus] = useState<QueryQueueStatusResponse | null>(null);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const [indexStatus, setIndexStatus] = useState<IndexStatusResponse | null>(null);
   const [backendOffline, setBackendOffline] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const isSubmittingRef = useRef(false);
 
-  const loadIndexStatus = useCallback(async () => {
+  const loadWorkspaceStatus = useCallback(async () => {
     try {
-      const status = await apiClient.getIndexStatus();
+      const [status, diag] = await Promise.all([
+        apiClient.getIndexStatus(),
+        apiClient.getDiagnostics(false).catch(() => null),
+      ]);
       setIndexStatus(status);
       setBackendOffline(false);
+
+      if (diag) {
+        const defaultModel = diag.default_model || diag.ollama?.configured_model;
+        if (defaultModel) {
+          setSelectedModel((prev) => prev || defaultModel);
+        }
+        const installed = diag.ollama?.available_models ?? [];
+        if (installed.length > 0) {
+          const merged = Array.from(
+            new Set([defaultModel || "qwen3:1.7b", ...installed, "qwen3:4b"])
+          ).filter(Boolean);
+          setAvailableModels(merged);
+        }
+      }
     } catch {
       setBackendOffline(true);
     }
   }, []);
 
   useEffect(() => {
-    loadIndexStatus();
-  }, [loadIndexStatus]);
+    loadWorkspaceStatus();
+  }, [loadWorkspaceStatus]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -59,12 +83,33 @@ export default function ChatPage() {
   useEffect(() => {
     if (!isLoading) {
       setElapsedSec(0);
+      setQueueStatus(null);
       return;
     }
+
+    let cancelled = false;
+    const pollQueueStatus = async () => {
+      try {
+        const st = await apiClient.getQueryStatus();
+        if (!cancelled) {
+          setQueueStatus(st);
+        }
+      } catch {
+        // Ignore transient status poll errors during active query
+      }
+    };
+
+    pollQueueStatus();
     const timer = setInterval(() => {
       setElapsedSec((prev) => prev + 1);
     }, 1000);
-    return () => clearInterval(timer);
+    const statusInterval = setInterval(pollQueueStatus, 1000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      clearInterval(statusInterval);
+    };
   }, [isLoading]);
 
   const handleCancel = () => {
@@ -73,8 +118,9 @@ export default function ChatPage() {
 
   const handleSend = async (questionText?: string) => {
     const question = (questionText || inputValue).trim();
-    if (!question || isLoading) return;
+    if (!question || isLoading || isSubmittingRef.current) return;
 
+    isSubmittingRef.current = true;
     setErrorNotice(null);
 
     const userMessage: ChatMessageData = {
@@ -98,6 +144,7 @@ export default function ChatPage() {
 
     try {
       const response = await apiClient.queryDocuments(question, topK, {
+        model: selectedModel,
         signal: controller.signal,
       });
 
@@ -149,6 +196,7 @@ export default function ChatPage() {
       setMessages((prev) => [...prev, errorMsg]);
     } finally {
       abortControllerRef.current = null;
+      isSubmittingRef.current = false;
       setIsLoading(false);
     }
   };
@@ -166,6 +214,26 @@ export default function ChatPage() {
       subtitle="Strictly grounded question-answering with anti-fabrication citations"
       actions={
         <div className="flex items-center gap-2">
+          <div className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0d1527] border border-[#1e2f52] text-xs text-slate-300">
+            <Cpu className="w-3.5 h-3.5 text-indigo-400" />
+            <label htmlFor="chat-model-select" className="text-slate-400">
+              Model:
+            </label>
+            <select
+              id="chat-model-select"
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              disabled={isLoading}
+              className="bg-transparent text-slate-200 font-mono outline-none cursor-pointer"
+            >
+              {availableModels.map((modelName) => (
+                <option key={modelName} value={modelName} className="bg-[#0a0f1d]">
+                  {modelName}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0d1527] border border-[#1e2f52] text-xs text-slate-300">
             <Sliders className="w-3.5 h-3.5 text-blue-400" />
             <label htmlFor="chat-topk-select" className="text-slate-400">
@@ -178,14 +246,14 @@ export default function ChatPage() {
               disabled={isLoading}
               className="bg-transparent text-slate-200 font-mono outline-none cursor-pointer"
             >
+              <option value={2} className="bg-[#0a0f1d]">
+                Top 2 Chunks
+              </option>
               <option value={3} className="bg-[#0a0f1d]">
                 Top 3 Chunks
               </option>
               <option value={5} className="bg-[#0a0f1d]">
                 Top 5 Chunks
-              </option>
-              <option value={10} className="bg-[#0a0f1d]">
-                Top 10 Chunks
               </option>
             </select>
           </div>
@@ -218,7 +286,7 @@ export default function ChatPage() {
             </div>
             <button
               type="button"
-              onClick={loadIndexStatus}
+              onClick={loadWorkspaceStatus}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-900/40 hover:bg-red-800/40 border border-red-700/50 text-[11px] shrink-0"
             >
               <RefreshCw className="w-3 h-3" />
@@ -325,14 +393,36 @@ export default function ChatPage() {
                     <div className="flex items-center gap-3">
                       <div className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin shrink-0" />
                       <span>
-                        Retrieving FAISS passages &amp; generating grounded answer with Qwen3 4B...{" "}
+                        {queueStatus && queueStatus.queued_requests > 0 ? (
+                          <>
+                            Waiting in single-slot Ollama queue (
+                            {queueStatus.active_generations} active,{" "}
+                            {queueStatus.queued_requests} waiting)...{" "}
+                          </>
+                        ) : (
+                          <>
+                            Retrieving FAISS passages &amp; generating answer with{" "}
+                            <span className="font-mono text-slate-100">
+                              {selectedModel}
+                            </span>
+                            ...{" "}
+                          </>
+                        )}
                         <span className="font-mono text-blue-400">{elapsedSec}s</span>
                       </span>
                     </div>
-                    {elapsedSec >= 15 && (
-                      <p className="text-[11px] text-slate-400 pl-7">
-                        Local Qwen3 4B inference typically takes 20–90s depending on context size and GPU memory.
+                    {queueStatus && queueStatus.queued_requests > 0 ? (
+                      <p className="text-[11px] text-amber-300/90 pl-7">
+                        Requests are serialized safely to protect 8 GB laptop memory. Click Cancel anytime to leave the queue.
                       </p>
+                    ) : (
+                      elapsedSec >= 10 && (
+                        <p className="text-[11px] text-slate-400 pl-7">
+                          {selectedModel.startsWith("qwen3:1.7b")
+                            ? "First cold load takes ~10-40s depending on RAM; subsequent warm answers typically finish in 2-4s."
+                            : "Local fallback inference can take 20-120s depending on context size and available RAM."}
+                        </p>
+                      )
                     )}
                   </div>
                 </div>
@@ -356,7 +446,7 @@ export default function ChatPage() {
               {errorNotice.toLowerCase().includes("ollama") && (
                 <p className="mt-1 text-[11px] text-slate-400">
                   Tip: Ensure Ollama is running (<code className="text-slate-300 font-mono">ollama serve</code>) and{" "}
-                  <code className="text-slate-300 font-mono">qwen3:4b</code> is installed (<code className="text-slate-300 font-mono">ollama pull qwen3:4b</code>).
+                  <code className="text-slate-300 font-mono">{selectedModel}</code> is installed (<code className="text-slate-300 font-mono">ollama pull {selectedModel}</code>).
                 </p>
               )}
             </div>
