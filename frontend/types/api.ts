@@ -1,5 +1,5 @@
 /**
- * TypeScript API contracts matching FastAPI backend schemas exactly.
+ * TypeScript API contracts matching FastAPI backend schemas.
  */
 
 export interface DocumentMetadata {
@@ -108,6 +108,9 @@ export interface QueryResponse {
   model: string;
   total_citations: number;
   total_retrieved: number;
+  request_id?: string | null;
+  processing_time_ms?: number | null;
+  timings_ms?: Record<string, number>;
 }
 
 export interface HealthResponse {
@@ -116,8 +119,33 @@ export interface HealthResponse {
   version: string;
 }
 
+export interface OllamaDiagnostics {
+  ollama_host: string;
+  configured_model: string;
+  ollama_reachable: boolean;
+  model_installed: boolean;
+  available_models: string[];
+  generation_tested: boolean;
+  generation_ok: boolean | null;
+  generation_latency_ms: number | null;
+  check_latency_ms: number;
+  error: string | null;
+}
+
+export interface DiagnosticsResponse {
+  backend_status: string;
+  application: string;
+  version: string;
+  total_documents: number;
+  total_chunks: number;
+  embedding_model: string;
+  embedding_dimension: number;
+  chunk_size: number;
+  chunk_overlap: number;
+  ollama: OllamaDiagnostics;
+}
+
 export interface ApiError {
   detail: string;
   status?: number;
 }
-

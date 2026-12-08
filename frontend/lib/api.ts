@@ -1,10 +1,11 @@
 /**
  * FastAPI Backend API Client for RAG-Based AI Research Assistant.
- * Handles network requests, error translation, and response typed parsing.
+ * Handles network requests, timeouts, cancellations, and typed error translation.
  */
 
 import type {
   DeleteResponse,
+  DiagnosticsResponse,
   DocumentIndexResponse,
   DocumentListResponse,
   HealthResponse,
@@ -17,63 +18,123 @@ import type {
   UploadResponse,
 } from "../types/api.ts";
 
+export const DEFAULT_API_TIMEOUT_MS = 15_000;
+export const UPLOAD_TIMEOUT_MS = 120_000;
+export const QUERY_TIMEOUT_MS = 190_000;
+
 export class ApiClientError extends Error {
   public status: number;
   public detail: string;
+  public isTimeout: boolean;
+  public isAborted: boolean;
 
-  constructor(status: number, detail: string) {
+  constructor(
+    status: number,
+    detail: string,
+    options: { isTimeout?: boolean; isAborted?: boolean } = {}
+  ) {
     super(detail);
     this.name = "ApiClientError";
     this.status = status;
     this.detail = detail;
+    this.isTimeout = Boolean(options.isTimeout);
+    this.isAborted = Boolean(options.isAborted);
   }
 }
 
 /**
  * Returns the resolved backend API base URL.
- * In browser: uses NEXT_PUBLIC_BACKEND_URL or falls back to Next.js rewrite /backend-api proxy.
- * In server-side: uses process.env.BACKEND_URL or NEXT_PUBLIC_BACKEND_URL.
+ * Uses NEXT_PUBLIC_BACKEND_URL when set; in local browser sessions defaults directly
+ * to http://127.0.0.1:8000 so long-running RAG queries bypass Next.js's 30s rewrite timeout.
  */
 export function getApiBaseUrl(): string {
-  // If explicitly configured, use it
   if (process.env.NEXT_PUBLIC_BACKEND_URL) {
     return process.env.NEXT_PUBLIC_BACKEND_URL.replace(/\/$/, "");
   }
 
-  // In browser runtime, use Next.js internal proxy route to eliminate CORS issues
   if (typeof window !== "undefined") {
+    const host = window.location?.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "http://127.0.0.1:8000";
+    }
     return "/backend-api";
   }
 
-  // In Node.js server runtime
   return "http://127.0.0.1:8000";
+}
+
+export interface RequestOptions extends RequestInit {
+  timeoutMs?: number;
 }
 
 async function request<T>(
   endpoint: string,
-  options: RequestInit = {}
+  options: RequestOptions = {}
 ): Promise<T> {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
   const baseUrl = getApiBaseUrl();
   const url = `${baseUrl}${endpoint.startsWith("/") ? endpoint : `/${endpoint}`}`;
 
-  const headers = new Headers(options.headers || {});
+  const headers = new Headers(fetchOptions.headers || {});
   if (!headers.has("Accept")) {
     headers.set("Accept", "application/json");
   }
 
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new ApiClientError(499, "Request was cancelled by the user.", {
+        isAborted: true,
+      });
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const timeoutId =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
   let response: Response;
   try {
     response = await fetch(url, {
-      ...options,
+      ...fetchOptions,
       headers,
+      signal: controller.signal,
     });
   } catch (err: unknown) {
+    if (timedOut) {
+      throw new ApiClientError(
+        408,
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s while waiting for backend response.`,
+        { isTimeout: true }
+      );
+    }
+    if (
+      externalSignal?.aborted ||
+      (err instanceof Error && err.name === "AbortError")
+    ) {
+      throw new ApiClientError(499, "Request was cancelled.", {
+        isAborted: true,
+      });
+    }
     const message =
       err instanceof Error ? err.message : "Network connection failure";
     throw new ApiClientError(
       0,
       `Failed to connect to backend server at ${baseUrl}. Ensure FastAPI is running on port 8000. (${message})`
     );
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   if (!response.ok) {
@@ -93,7 +154,9 @@ async function request<T>(
       // response wasn't JSON
     }
 
-    throw new ApiClientError(response.status, errorDetail);
+    throw new ApiClientError(response.status, errorDetail, {
+      isTimeout: response.status === 504 || response.status === 408,
+    });
   }
 
   return response.json() as Promise<T>;
@@ -101,10 +164,20 @@ async function request<T>(
 
 export const apiClient = {
   /**
-   * Health status check
+   * Fast backend health status check
    */
   async getHealth(): Promise<HealthResponse> {
-    return request<HealthResponse>("/health");
+    return request<HealthResponse>("/health", { timeoutMs: 8_000 });
+  },
+
+  /**
+   * Comprehensive backend, FAISS, and Ollama diagnostics
+   */
+  async getDiagnostics(testGeneration = false): Promise<DiagnosticsResponse> {
+    const query = testGeneration ? "?test_generation=true" : "";
+    return request<DiagnosticsResponse>(`/api/diagnostics${query}`, {
+      timeoutMs: testGeneration ? 55_000 : 12_000,
+    });
   },
 
   /**
@@ -124,41 +197,19 @@ export const apiClient = {
   /**
    * Upload a PDF file to the backend
    */
-  async uploadDocument(file: File): Promise<UploadResponse> {
+  async uploadDocument(
+    file: File,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+  ): Promise<UploadResponse> {
     const formData = new FormData();
     formData.append("file", file);
 
-    const baseUrl = getApiBaseUrl();
-    const url = `${baseUrl}/api/documents/upload`;
-
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        method: "POST",
-        body: formData,
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Network error";
-      throw new ApiClientError(
-        0,
-        `Upload failed: could not connect to backend. (${msg})`
-      );
-    }
-
-    if (!response.ok) {
-      let detail = `Upload failed with status ${response.status}`;
-      try {
-        const errorJson = await response.json();
-        if (errorJson?.detail) {
-          detail = errorJson.detail;
-        }
-      } catch {
-        // Fallback detail
-      }
-      throw new ApiClientError(response.status, detail);
-    }
-
-    return response.json() as Promise<UploadResponse>;
+    return request<UploadResponse>("/api/documents/upload", {
+      method: "POST",
+      body: formData,
+      timeoutMs: options.timeoutMs ?? UPLOAD_TIMEOUT_MS,
+      signal: options.signal,
+    });
   },
 
   /**
@@ -190,6 +241,7 @@ export const apiClient = {
       `/api/documents/${encodeURIComponent(filename)}/process${queryStr}`,
       {
         method: "POST",
+        timeoutMs: UPLOAD_TIMEOUT_MS,
       }
     );
   },
@@ -213,6 +265,7 @@ export const apiClient = {
       `/api/documents/${encodeURIComponent(filename)}/index${queryStr}`,
       {
         method: "POST",
+        timeoutMs: UPLOAD_TIMEOUT_MS,
       }
     );
   },
@@ -243,7 +296,8 @@ export const apiClient = {
    */
   async queryDocuments(
     question: string,
-    topK = 5
+    topK = 5,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {}
   ): Promise<QueryResponse> {
     const payload: QueryRequest = {
       question,
@@ -256,7 +310,8 @@ export const apiClient = {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      timeoutMs: options.timeoutMs ?? QUERY_TIMEOUT_MS,
+      signal: options.signal,
     });
   },
 };
-

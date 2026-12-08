@@ -10,6 +10,8 @@ describe("API Client & Error Handling", () => {
       assert.equal(error.status, 404);
       assert.equal(error.detail, "Document 'sample.pdf' not found.");
       assert.equal(error.message, "Document 'sample.pdf' not found.");
+      assert.equal(error.isTimeout, false);
+      assert.equal(error.isAborted, false);
     });
 
     it("handles 503 service unavailable error appropriately", () => {
@@ -22,6 +24,16 @@ describe("API Client & Error Handling", () => {
       const error = new ApiClientError(0, "Failed to connect to backend server.");
       assert.equal(error.status, 0);
       assert.ok(error.message.includes("connect"));
+    });
+
+    it("tracks timeout and abort flags accurately", () => {
+      const timeoutErr = new ApiClientError(408, "Request timed out", { isTimeout: true });
+      assert.equal(timeoutErr.isTimeout, true);
+      assert.equal(timeoutErr.isAborted, false);
+
+      const abortErr = new ApiClientError(499, "Request cancelled", { isAborted: true });
+      assert.equal(abortErr.isAborted, true);
+      assert.equal(abortErr.isTimeout, false);
     });
   });
 
@@ -39,9 +51,12 @@ describe("API Client & Error Handling", () => {
         const url = getApiBaseUrl();
         assert.equal(url, "http://api.research.internal:8000");
       } finally {
-        process.env.NEXT_PUBLIC_BACKEND_URL = prev;
+        if (prev === undefined) {
+          delete process.env.NEXT_PUBLIC_BACKEND_URL;
+        } else {
+          process.env.NEXT_PUBLIC_BACKEND_URL = prev;
+        }
       }
     });
   });
 });
-

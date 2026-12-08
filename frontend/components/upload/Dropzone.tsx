@@ -19,7 +19,6 @@ export function Dropzone({ onFileSelect, disabled = false }: DropzoneProps) {
   const validateAndPass = (file: File) => {
     setValidationError(null);
 
-    // Validate PDF extension and mime type
     const isPdf =
       file.name.toLowerCase().endsWith(".pdf") ||
       file.type === "application/pdf";
@@ -29,7 +28,6 @@ export function Dropzone({ onFileSelect, disabled = false }: DropzoneProps) {
       return;
     }
 
-    // Validate size limit
     if (file.size <= 0) {
       setValidationError("The selected file is empty (0 bytes).");
       return;
@@ -37,7 +35,7 @@ export function Dropzone({ onFileSelect, disabled = false }: DropzoneProps) {
 
     if (file.size > MAX_FILE_SIZE) {
       setValidationError(
-        `File exceeds maximum limit of 25MB (selected size: ${formatBytes(file.size)}).`
+        `File exceeds maximum limit of 25 MB (selected size: ${formatBytes(file.size)}).`
       );
       return;
     }
@@ -69,19 +67,31 @@ export function Dropzone({ onFileSelect, disabled = false }: DropzoneProps) {
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
       validateAndPass(e.target.files[0]);
-      // Reset input value so re-selecting the same file fires change event
       e.target.value = "";
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      fileInputRef.current?.click();
     }
   };
 
   return (
     <div className="space-y-3">
       <div
+        role="button"
+        tabIndex={disabled ? -1 : 0}
+        aria-label="Upload PDF research paper by dragging and dropping or browsing files"
+        aria-disabled={disabled}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
+        onKeyDown={handleKeyDown}
         onClick={() => !disabled && fileInputRef.current?.click()}
-        className={`border-2 border-dashed rounded-2xl p-8 sm:p-12 text-center transition-all cursor-pointer relative overflow-hidden ${
+        className={`border-2 border-dashed rounded-2xl p-8 sm:p-12 text-center transition-all cursor-pointer relative overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
           disabled
             ? "border-slate-800 bg-[#0a0f1d]/50 cursor-not-allowed opacity-60"
             : isDragOver
@@ -96,9 +106,10 @@ export function Dropzone({ onFileSelect, disabled = false }: DropzoneProps) {
           accept=".pdf,application/pdf"
           disabled={disabled}
           className="hidden"
+          aria-hidden="true"
         />
 
-        <div className="w-14 h-14 rounded-2xl bg-blue-600/15 border border-blue-500/30 flex items-center justify-center mx-auto mb-4 text-blue-400 group-hover:scale-105 transition-transform">
+        <div className="w-14 h-14 rounded-2xl bg-blue-600/15 border border-blue-500/30 flex items-center justify-center mx-auto mb-4 text-blue-400">
           <UploadCloud className="w-7 h-7" />
         </div>
 
@@ -106,10 +117,14 @@ export function Dropzone({ onFileSelect, disabled = false }: DropzoneProps) {
           Drag and drop your PDF research paper here
         </h3>
         <p className="text-xs text-slate-400 mt-1.5 max-w-sm mx-auto">
-          Or <span className="text-blue-400 font-medium underline underline-offset-2">browse files</span> from your computer
+          Or{" "}
+          <span className="text-blue-400 font-medium underline underline-offset-2">
+            browse files
+          </span>{" "}
+          from your computer
         </p>
 
-        <div className="mt-4 flex items-center justify-center gap-4 text-[11px] text-slate-500 font-medium">
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-[11px] text-slate-400 font-medium">
           <span>• Format: PDF (.pdf)</span>
           <span>• Max Size: 25 MB</span>
           <span>• PyMuPDF text parsing</span>
@@ -117,7 +132,10 @@ export function Dropzone({ onFileSelect, disabled = false }: DropzoneProps) {
       </div>
 
       {validationError && (
-        <div className="p-3 rounded-xl bg-red-950/40 border border-red-500/30 text-red-300 text-xs flex items-center gap-2">
+        <div
+          role="alert"
+          className="p-3 rounded-xl bg-red-950/40 border border-red-500/30 text-red-300 text-xs flex items-center gap-2"
+        >
           <AlertTriangle className="w-4 h-4 shrink-0 text-red-400" />
           <span>{validationError}</span>
         </div>
@@ -125,4 +143,3 @@ export function Dropzone({ onFileSelect, disabled = false }: DropzoneProps) {
     </div>
   );
 }
-

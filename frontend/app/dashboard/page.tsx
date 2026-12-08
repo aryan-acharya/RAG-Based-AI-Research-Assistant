@@ -46,9 +46,15 @@ export default function DashboardPage() {
         console.warn("Could not load vector status:", statusRes.reason);
       }
 
-      if (docsRes.status === "rejected" && statusRes.status === "rejected") {
+      if (docsRes.status === "rejected" || statusRes.status === "rejected") {
+        const failedReason =
+          docsRes.status === "rejected"
+            ? docsRes.reason
+            : statusRes.status === "rejected"
+            ? statusRes.reason
+            : null;
         setError(
-          docsRes.reason?.message || "Failed to communicate with FastAPI backend."
+          failedReason?.message || "Failed to communicate with FastAPI backend."
         );
       }
     } catch (err: unknown) {

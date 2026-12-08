@@ -114,7 +114,9 @@ export function DocumentTable({
         >
           <span>{actionMessage.text}</span>
           <button
+            type="button"
             onClick={() => setActionMessage(null)}
+            aria-label="Dismiss message"
             className="text-slate-400 hover:text-white ml-2"
           >
             ×
@@ -260,8 +262,10 @@ export function DocumentTable({
                           </button>
 
                           <button
+                            type="button"
                             onClick={() => setDeleteConfirmDoc(doc.filename)}
                             disabled={isBusy}
+                            aria-label={`Delete ${doc.filename}`}
                             className="p-1.5 rounded-lg bg-red-950/20 hover:bg-red-900/30 text-red-400 border border-red-500/20 transition-colors disabled:opacity-50"
                             title="Delete document"
                           >

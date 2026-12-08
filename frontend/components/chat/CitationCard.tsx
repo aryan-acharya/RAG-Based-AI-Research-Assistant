@@ -14,9 +14,11 @@ export function CitationCard({ citation }: CitationCardProps) {
 
   return (
     <div className="rounded-xl bg-[#0a0f1d] border border-[#1e2f52] hover:border-blue-500/40 transition-all text-xs overflow-hidden">
-      <div
+      <button
+        type="button"
         onClick={() => setIsExpanded(!isExpanded)}
-        className="p-3 flex items-center justify-between cursor-pointer select-none bg-[#0e1628]/60 hover:bg-[#111c34]"
+        aria-expanded={isExpanded}
+        className="w-full p-3 flex items-center justify-between gap-2 text-left cursor-pointer bg-[#0e1628]/60 hover:bg-[#111c34] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="font-semibold text-blue-400 bg-blue-500/10 border border-blue-500/20 px-2 py-0.5 rounded text-[11px] font-mono shrink-0">
@@ -40,27 +42,23 @@ export function CitationCard({ citation }: CitationCardProps) {
           <span className="text-[10px] font-mono text-emerald-400 font-semibold">
             {formatScore(citation.score)}
           </span>
-          <button
-            type="button"
-            className="text-slate-400 hover:text-white p-0.5"
-            aria-label={isExpanded ? "Collapse excerpt" : "Expand excerpt"}
-          >
+          <span className="text-slate-400 p-0.5" aria-hidden="true">
             {isExpanded ? (
               <ChevronUp className="w-3.5 h-3.5" />
             ) : (
               <ChevronDown className="w-3.5 h-3.5" />
             )}
-          </button>
+          </span>
         </div>
-      </div>
+      </button>
 
       {isExpanded && (
         <div className="p-3 pt-2 border-t border-[#15203b] bg-[#070b14]/70 space-y-2">
-          <p className="text-slate-300 font-serif text-[12px] leading-relaxed whitespace-pre-wrap bg-[#0a0f1d] p-3 rounded-lg border border-[#1e2f52]">
+          <p className="text-slate-300 font-serif text-[12px] leading-relaxed whitespace-pre-wrap break-words bg-[#0a0f1d] p-3 rounded-lg border border-[#1e2f52]">
             &ldquo;{citation.text}&rdquo;
           </p>
-          <div className="flex justify-between items-center text-[10px] text-slate-500 font-mono">
-            <span>Chunk ID: {citation.chunk_id}</span>
+          <div className="flex flex-wrap justify-between items-center gap-2 text-[10px] text-slate-400 font-mono">
+            <span className="break-all">Chunk ID: {citation.chunk_id}</span>
             <span>Index #{citation.chunk_index}</span>
           </div>
         </div>
@@ -68,4 +66,3 @@ export function CitationCard({ citation }: CitationCardProps) {
     </div>
   );
 }
-
